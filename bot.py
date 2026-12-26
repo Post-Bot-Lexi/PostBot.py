@@ -147,7 +147,7 @@ TG_LOCAL = threading.local()
 # ambiguous timeout must not trigger a duplicate prompt or published post.
 _TG_SAFE_RETRY_METHODS = {
     "editMessageText", "editMessageCaption", "editMessageMedia",
-    "editMessageReplyMarkup", "getFile", "getMe", "getChat",
+    "editMessageReplyMarkup", "getFile", "getChat",
     "getChatMember", "getChatAdministrators", "getWebhookInfo",
     "setWebhook", "deleteWebhook",
 }
@@ -438,6 +438,8 @@ def tg(method, payload=None):
     if active_uid is not None and active_generation is not None:
         if _process_generation(active_uid) != int(active_generation):
             raise _ProcessCancelled()
+    if method == "getMe":
+        return _bot_profile()
     payload = dict(payload or {})
     payload.pop("_bypass_active_panel_router", None)
     payload.pop("_new_task_report", None)
@@ -2123,7 +2125,7 @@ def _lookup_source_keyboards(chat_id, first_id, last_id):
 
 
 PAGE_TEXT_DEFINITIONS = {
-    "admin_root": ("ADMIN", '<b>POST BUILDER {bot_mention}</b>\n\n<i>Create, import, edit, format, preview, and publish posts using the controls available below.</i>\n\n<i>cʜᴏᴏsᴇ ᴀ ᴡᴏʀᴋsᴘᴀᴄᴇ.</i>', []),
+    "admin_root": ("ADMIN", '<u><b>POST BUILDER</b></u> <b><i>{bot_mention}</i></b>\n\n<i>Create, import, edit, format, preview, and publish posts using the controls available below.</i>\n\n<i>cʜᴏᴏsᴇ ᴀ ᴡᴏʀᴋsᴘᴀᴄᴇ.</i>', []),
     "user_root": ("USER PANEL", "<tg-emoji emoji-id=\"5807891773946598031\">❤</tg-emoji> PREMIUM POSTS\n━━━━━━━━━━━━━━━━━━\n\nChoose Font to format text or Post to create and publish a post.", []),
     "nonuser_message": ("NON-USER MESSAGE", "<tg-emoji emoji-id=\"5929331428780151040\">🚫</tg-emoji> NON-USER MESSAGE\n\nCᴜʀʀᴇɴᴛ Mᴇssᴀɢᴇ:\n{Current Message}", ["Current Message"]),
     "font_menu": ("FONT", "<tg-emoji emoji-id=\"6107391568757397054\">🔄</tg-emoji> FONT\n━━━━━━━━━━━━━━━━━━\n\n<tg-emoji emoji-id=\"5258477770735885832\">📄</tg-emoji> {Font Count} FONT STYLES\n\nSelect a font style to apply to the text you send next.", ["Font Count"]),
@@ -2208,31 +2210,84 @@ def _placeholder_key(value):
     return re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
 
 _BOT_MENTION_CACHE = None
+_BOT_PROFILE_LOCK = threading.RLock()
+_BOT_PROFILE_INITIALIZED = False
+
+
+def _valid_bot_profile(me):
+    return (isinstance(me, dict) and str(me.get("id")) == BOT_ID
+            and me.get("is_bot") is True and bool(me.get("first_name"))
+            and bool(re.fullmatch(r"[A-Za-z0-9_]+", str(me.get("username") or ""))))
+
+
+def _refresh_bot_profile():
+    """Replace the last successful profile only after a valid Telegram response."""
+    global _BOT_MENTION_CACHE
+    response = _telegram_request("getMe", {})
+    me = response.get("result") if isinstance(response, dict) and response.get("ok") else None
+    if not _valid_bot_profile(me):
+        return
+    if supabase:
+        try:
+            supabase.raw_db["bot_profiles"].update_one(
+                {"_id": int(BOT_ID)}, {"$set": {"profile": me}}, upsert=True)
+        except Exception as exc:
+            print(f"BOT PROFILE SAVE ERROR: {type(exc).__name__}", flush=True)
+    with _BOT_PROFILE_LOCK:
+        _BOT_MENTION_CACHE = me
+
+
+def _next_bot_profile_refresh(now):
+    local = now.astimezone(ZoneInfo("Asia/Kolkata"))
+    return (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _schedule_bot_profile_refresh():
+    now = datetime.now(timezone.utc)
+    timer = threading.Timer((_next_bot_profile_refresh(now) - now).total_seconds(),
+                            _daily_bot_profile_refresh)
+    timer.daemon = True
+    timer.start()
+
+
+def _daily_bot_profile_refresh():
+    try:
+        _refresh_bot_profile()
+    except Exception as exc:
+        print(f"BOT PROFILE REFRESH ERROR: {type(exc).__name__}", flush=True)
+    finally:
+        _schedule_bot_profile_refresh()
+
+
+def _bot_profile():
+    """Serve getMe callers from a single durable identity cache, never per page."""
+    global _BOT_MENTION_CACHE, _BOT_PROFILE_INITIALIZED
+    with _BOT_PROFILE_LOCK:
+        if not _BOT_PROFILE_INITIALIZED and BOT_ID:
+            try:
+                if supabase:
+                    doc = supabase.raw_db["bot_profiles"].find_one({"_id": int(BOT_ID)}) or {}
+                    if _valid_bot_profile(doc.get("profile")):
+                        _BOT_MENTION_CACHE = doc["profile"]
+                if _BOT_MENTION_CACHE is None:
+                    _refresh_bot_profile()
+            except Exception as exc:
+                print(f"BOT PROFILE INIT ERROR: {type(exc).__name__}", flush=True)
+            finally:
+                _BOT_PROFILE_INITIALIZED = True
+                _schedule_bot_profile_refresh()
+        if _BOT_MENTION_CACHE is not None:
+            return {"ok": True, "result": dict(_BOT_MENTION_CACHE)}
+        return {"ok": False, "description": "Bot profile unavailable"}
 
 
 def _bot_mention():
-    """Return the bot's own linked name, matching the Bot repository's pattern."""
-    global _BOT_MENTION_CACHE
-    if _BOT_MENTION_CACHE is not None:
-        return _BOT_MENTION_CACHE
-    import html
-    response = tg("getMe", {})
-    me = response.get("result") or {} if isinstance(response, dict) else {}
-    username = str(me.get("username") or "").strip()
-    first_name = str(me.get("first_name") or "").strip()
-    last_name = str(me.get("last_name") or "").strip()
-    bot_name = html.escape(" ".join(part for part in (first_name, last_name) if part) or "Bot", quote=True)
-    _BOT_MENTION_CACHE = (
-        f'<a href="https://t.me/{html.escape(username, quote=True)}">{bot_name}</a>'
-        if username else bot_name
-    )
-    if response.get("ok") and me.get("id"):
-        print(
-            f"BOT IDENTITY: bot_id={me.get('id')} "
-            f"username=@{username or 'unavailable'}",
-            flush=True,
-        )
-    return _BOT_MENTION_CACHE
+    """Return the original, safely escaped name linked to this bot's profile."""
+    me = _bot_profile().get("result") or {}
+    name = html_lib.escape(" ".join(part for part in
+                          (me.get("first_name"), me.get("last_name")) if part) or "Bot")
+    username = me.get("username")
+    return f'<a href="https://t.me/{username}">{name}</a>' if username else name
 
 
 def _page_text(key, **details):
@@ -2387,6 +2442,9 @@ def _fontpost_replace_unknown_emojis(value):
 def _fontpost_render_ui_text(value):
     """Remove unsupported custom-emoji wrappers without corrupting text."""
     text = str(value or "")
+    if text.startswith("<u><b>POST BUILDER</b></u> <b><i>"):
+        heading, sep, rest = text.partition("\n")
+        return heading + sep + _fontpost_render_ui_text(rest)
     # Keep inner fallback text; headings sometimes store their first letter
     # inside a Premium Emoji tag.
     text = re.sub(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", r"\1", text, flags=re.I | re.S)
@@ -9539,6 +9597,18 @@ async def _widget_query_handler(event):
     await asyncio.to_thread(widget.answer, query, tg, is_admin)
 
 
+async def _aiogram_bot_profile(make_request, bot, method):
+    from aiogram.methods import GetMe
+    from aiogram.types import User
+    from aiogram.exceptions import TelegramAPIError
+    if isinstance(method, GetMe):
+        result = await asyncio.to_thread(_bot_profile)
+        if not result.get("ok"):
+            raise TelegramAPIError(method=method, message=result["description"])
+        return User.model_validate(result["result"], context={"bot": bot})
+    return await make_request(bot, method)
+
+
 def _ensure_aiogram_transport():
     global _AIROGRAM_BOT, _AIROGRAM_DISPATCHER, _AIROGRAM_LOOP, _AIROGRAM_LOOP_THREAD
     with _AIROGRAM_START_LOCK:
@@ -9548,6 +9618,7 @@ def _ensure_aiogram_transport():
             print("AIOGRAM: BOT_TOKEN missing; update receiver not started", flush=True)
             return False
         _AIROGRAM_BOT = AiogramBot(token=BOT_TOKEN)
+        _AIROGRAM_BOT.session.middleware(_aiogram_bot_profile)
         _AIROGRAM_BOT.session.middleware(telegram_limits.aiogram_request)
         _AIROGRAM_DISPATCHER = AiogramDispatcher()
         router = AiogramRouter(name="legacy-business-handler-bridge")
@@ -9967,6 +10038,7 @@ def _initialize_alarm_schedule():
 
 
 def _initialize_background_services():
+    _bot_profile()
     # MongoDB schedule/index seeding can be slow or temporarily blocked.
     # Never let that delay webhook registration or stop Telegram replies.
     try:

@@ -80,6 +80,10 @@ def panel(value, title=None, *, rows=None):
     if title and not re.search(r"<(?:b|strong|u|ins)>", first, re.I) and (
             not rest or len(first) > 72 or first.startswith("<i>")):
         first, rest = title, value
+    # The homepage has a mixed-format heading built from a trusted, escaped
+    # Telegram bot profile. Preserve it across repeated panel normalization.
+    if first.startswith("<u><b>POST BUILDER</b></u> <b><i>") and first.endswith("</i></b>"):
+        return first + ("\n\n" + _italic(rest.strip()) if rest.strip() else "")
     # Do not uppercase hrefs, HTML entities, usernames or case-sensitive values.
     first = re.sub(r"</?(?:b|strong|u|ins|i|em)>", "", first, flags=re.I).strip()
     heading = re.sub(r"(<a\b[^>]*>.*?</a>|<code>.*?</code>|<[^>]+>|&(?:\w+|#\d+);|@\w+|https?://\S+)|([^<@&]+)",
