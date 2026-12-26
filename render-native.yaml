@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: postbot-py
+    runtime: python
+    branch: PostBot.py
+    plan: free
+    buildCommand: python -m pip install -r requirements.txt
+    startCommand: gunicorn bot:app
+    healthCheckPath: /health
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DATABASE
+        sync: false
+      - key: WEBHOOK_SECRET_TOKEN
+        sync: false

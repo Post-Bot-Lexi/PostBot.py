@@ -1,5 +1,11 @@
 # Post
 
+## Render deployment
+
+Choose one service per bot. For Docker, select the repository root and leave the Docker Command empty or enter `gunicorn bot:app`. The Dockerfile installs dependencies and starts one worker. Render provides PORT.
+
+For automatic setup select New → Blueprint, branch `PostBot.py` and use `render.yaml` for Docker or `render-native.yaml` for native Python. For manual native setup use the commands in step 4. A manually created service does not read a Blueprint automatically. Keep the old receiver stopped during cutover. The Python bot registers its webhook when it starts with a token and a Render URL.
+
 ## Set up one buyer's bot
 
 Use a separate Render service and MongoDB database for each bot. Owners within one installation share its settings, drafts and delivery defaults. Each owner has their own active tasks.
@@ -7,7 +13,7 @@ Use a separate Render service and MongoDB database for each bot. Owners within o
 1. Configure the service with the buyer's `BOT_TOKEN`, numeric Telegram `OWNER_ID` (multiple IDs can be comma-separated), `MONGODB_URI`, and a distinct `MONGODB_DATABASE`. Give the database user access only to that installation.
 2. Set a unique `WEBHOOK_SECRET_TOKEN` and keep `REQUIRE_WEBHOOK_SECRET=true`. The service uses Render's external URL automatically. If setting `WEBHOOK_URL` explicitly, use this service's HTTPS base URL.
 3. Set a unique `OWNER_ACTION_PASSWORD` per installation. The compatibility fallback is common to all copies. Leave `PASS` unset to require the password. A matching service override skips only the password prompt for verified owners.
-4. Install with `python -m pip install -r requirements.txt` and run `gunicorn -w 1 -b 0.0.0.0:$PORT bot:app`. Keep one worker and one running instance per bot.
+4. Install with `python -m pip install -r requirements.txt` and run `gunicorn bot:app`. Keep one worker and one running instance per bot.
 5. Give the bot the required posting, editing and pin permissions in the intended chats. Open `/settings` directly as the owner. The settings commands are intentionally omitted from Telegram's command list.
 
 ## MTProto and File Bots

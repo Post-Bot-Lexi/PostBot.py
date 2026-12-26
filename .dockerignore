@@ -1,0 +1,12 @@
+*
+!bot.py
+!gunicorn.conf.py
+!requirements.txt
+!core/
+!features/
+!ui/
+!your_application/
+**/__pycache__/
+**/*.pyc
+**/*.session*
+**/.env*
