@@ -57,6 +57,6 @@ def test_same_collection_name_is_independent_across_databases(monkeypatch):
     primary = MongoStorage("mongodb://example", "Post")
     secondary = MongoStorage("mongodb://example", "PostSecondary")
 
-    assert primary.db["b2_alarms"] is not secondary.db["b2_alarms"]
+    assert primary.db["process_cancel_fences"] is not secondary.db["process_cancel_fences"]
     assert primary.db["b2_post_drafts"] is not secondary.db["b2_post_drafts"]
     assert primary.db["scheduled_tasks"] is not secondary.db["scheduled_tasks"]

@@ -1,9 +1,4 @@
-"""In-memory one-shot task queue for the single Post bot.
-
-Only drafts and reminders are persistent in MongoDB. Delivery jobs, transient
-cleanup jobs, and snooze execution state stay in process memory and are rebuilt
-from reminder records when the bot starts.
-"""
+"""In-memory one-shot task queue for transient message cleanup."""
 import uuid
 from datetime import datetime, timezone, timedelta
 from pymongo import ASCENDING, ReturnDocument

@@ -57,7 +57,6 @@ from requests.adapters import HTTPAdapter
 from flask import Flask, request, jsonify, send_file, Response, stream_with_context
 from core import delivery_pin, media_reuse
 from core import scheduled_task_queue as _scheduled_task_queue, telegram_limits
-from features import alarm_clock as _alarm_clock
 
 try:
     from core.mongo_storage import MongoStorage
@@ -6840,7 +6839,7 @@ def callback(cq):
     chat = message.get("chat") or {}
     cid = int(chat.get("id") or 0)
     data = str(cq.get("data") or "")
-    if data.startswith(("ep:", "alarm_", "preview_noop")) or cid != uid or not uid:
+    if data.startswith(("ep:", "preview_noop")) or cid != uid or not uid:
         return _callback_impl(cq)
     mid = int(message.get("message_id") or 0)
     active = _active_panel_for_chat(cid)
@@ -6963,79 +6962,6 @@ def _callback_impl(cq):
         return
     if data.startswith("ep:"):
         # Retired callbacks from previously published keyboards are acknowledged silently.
-        return
-    if data.startswith("alarm_uploaded:"):
-        callback_token=data.split(":",1)[1]
-        if not is_admin(uid) or not supabase:
-            answer(cq.get("id"),"Not authorized.",True)
-            return
-        deliveries=supabase.db[_alarm_clock.DELIVERIES_COLLECTION]
-        record=deliveries.find_one({"callback_token":callback_token,"recipient_id":int(uid),"pending":True})
-        if record:
-            delivery_key=str(record.get("delivery_key") or "")
-            deliveries.update_one(
-                {"delivery_key":delivery_key,"pending":True},
-                {"$set":{"pending":False,"acknowledged_at":datetime.now(timezone.utc)},
-                 "$unset":{"snoozed_until":""}},
-            )
-            old_mid=int(record.get("message_id") or 0)
-            if old_mid:
-                tg("deleteMessage",{"chat_id":int(record.get("chat_id") or cid),"message_id":old_mid})
-            answer(cq.get("id"),"Uploaded.")
-        else:
-            answer(cq.get("id"),"Reminder already cleared.")
-        return
-    if data.startswith("alarm_snooze:"):
-        callback_token=data.split(":",1)[1]
-        if not is_admin(uid) or not supabase:
-            answer(cq.get("id"),"Not authorized.",True)
-            return
-        deliveries=supabase.db[_alarm_clock.DELIVERIES_COLLECTION]
-        record=deliveries.find_one({"callback_token":callback_token,"recipient_id":int(uid),"pending":True})
-        if not record:
-            answer(cq.get("id"),"Reminder already cleared.",True)
-            return
-        delivery_key=str(record.get("delivery_key") or "")
-        now=datetime.now(timezone.utc)
-        due=now+timedelta(minutes=30)
-        task_key="alarm_snooze_"+hashlib.sha1((delivery_key+":"+str(int(now.timestamp()))).encode("utf-8")).hexdigest()[:24]
-        try:
-            changed=deliveries.update_one(
-                {"delivery_key":delivery_key,"callback_token":callback_token,"pending":True},
-                {"$set":{
-                    "pending":False,
-                    "snoozed_until":due,
-                    "snooze_requested_at":now,
-                    "snooze_count":int(record.get("snooze_count") or 0)+1,
-                }},
-            )
-            if getattr(changed,"modified_count",0)!=1:
-                answer(cq.get("id"),"Reminder already handled.",True)
-                return
-            _scheduled_task_queue.enqueue(
-                supabase.db,task_key,"alarm_snooze",
-                {"delivery_key":delivery_key,"chat_id":int(record.get("chat_id") or uid)},
-                available_at=due,
-            )
-            SCHEDULED_TASK_WAKE.set()
-            old_mid=int(record.get("message_id") or mid or 0)
-            if old_mid:
-                deleted=tg("deleteMessage",{"chat_id":int(record.get("chat_id") or cid),"message_id":old_mid})
-                if not deleted.get("ok"):
-                    print(f"ALARM SNOOZE: old alert cleanup failed key={delivery_key}: {deleted.get('description')}",flush=True)
-            print(f"ALARM SNOOZE QUEUED key={delivery_key} due={due.isoformat()} task={task_key}",flush=True)
-            answer(cq.get("id"),"Snoozed for 30 minutes.")
-        except Exception as exc:
-            deliveries.update_one(
-                {"delivery_key":delivery_key,"pending":False,"snoozed_until":due},
-                {"$set":{"pending":True},"$unset":{"snoozed_until":""}},
-            )
-            print(f"ALARM SNOOZE ERROR uid={uid}: {exc}",flush=True)
-            answer(cq.get("id"),"Could not snooze this reminder.",True)
-        return
-    if data.startswith("alarm_dismiss:"):
-        answer(cq.get("id"),"Dismissed.")
-        tg("editMessageText",{"chat_id":cid,"message_id":mid,"text":"Reminder dismissed."})
         return
     if _scan_feature:
         try:
@@ -7245,9 +7171,6 @@ def _callback_impl(cq):
         return
     if data == "root":
         admin_root(cid, mid, is_admin(uid)); return
-    if data in {"alarms", "alarm_widget"}:
-        answer(cq.get("id"), "Alarms and reminders have been removed.", True)
-        return
     if data == "font":
         font_menu(cid, mid, 1); return
     if data.startswith("font_style:"):
@@ -8198,7 +8121,7 @@ def _process_message_impl(msg):
     incoming_text = str(msg.get("text") or "").strip()
     is_slash_command = incoming_text.startswith("/") and not _forwarded(msg)
     incoming_command = incoming_text.split(maxsplit=1)[0].split("@", 1)[0].lower() if is_slash_command else ""
-    core_panel_commands = {"/start", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}
+    core_panel_commands = {"/start", "/settings", "/post", "/font_changer", "/edit", "/export"}
     if incoming_command in owner_settings.PROTECTED:
         return
     current_state = _session(uid)
@@ -8668,7 +8591,7 @@ def _process_message_impl(msg):
         return
     text=str(msg.get("text") or "")
     command=text.split(maxsplit=1)[0].split("@",1)[0].lower() if text else ""
-    if command in {"/start", "/settings", "/post", "/font_changer", "/edit", "/alarms", "/reminders", "/export"}:
+    if command in {"/start", "/settings", "/post", "/font_changer", "/edit", "/export"}:
         print(f"PROCESS COMMAND uid={uid} command={command} elapsed={time.monotonic()-started_at:.2f}s", flush=True)
         log_activity(uid, "command", {"command": command}); _clear_session(uid)
         if command in {"/start"}:
@@ -8684,8 +8607,6 @@ def _process_message_impl(msg):
             _open_edit(uid, cid)
         elif command == "/font_changer":
             command_panel_send(uid,cid,_page_text("font_menu",**{"Font Count":len(FONT_STYLES)}),_font_keyboard(1))
-        elif command in {"/alarms", "/reminders"}:
-            tg("sendMessage", {"chat_id": cid, "text": "Alarms and reminders have been removed."})
         return
     session=_session(uid)
     if not session or not session.get("flow") or not session.get("step"): return
@@ -8737,7 +8658,7 @@ def _export_json_default(value):
 
 
 def _export_database_data(uid, chat_id):
-    """Export every persisted draft and reminder directly from this bot's MongoDB."""
+    """Export every persisted draft directly from this bot's MongoDB."""
     if not is_admin(uid):
         return False
     if not supabase:
@@ -8747,7 +8668,6 @@ def _export_database_data(uid, chat_id):
         db = supabase.db
         # Read raw collections, not UI/cache projections, so every stored field survives.
         drafts = list(db["drafts"].find({}))
-        reminders = list(db[_alarm_clock.COLLECTION].find({}))
         payload = {
             "export": {
                 "format": "JSON",
@@ -8757,11 +8677,9 @@ def _export_database_data(uid, chat_id):
             },
             "counts": {
                 "drafts": len(drafts),
-                "reminders": len(reminders),
-                "total": len(drafts) + len(reminders),
+                "total": len(drafts),
             },
             "drafts": drafts,
-            "reminders": reminders,
         }
         content = json.dumps(payload, ensure_ascii=False, indent=2, default=_export_json_default)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", prefix="post_export_", delete=False) as handle:
@@ -8772,7 +8690,7 @@ def _export_database_data(uid, chat_id):
                 response = telegram_limits.post(_tg_session(),
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
                     data={"chat_id": str(chat_id), "parse_mode": "HTML", "caption": (
-                        f"✨ <i>Database Export\nDrafts: {len(drafts)} | Reminders: {len(reminders)}</i>"
+                        f"✨ <i>Database Export\nDrafts: {len(drafts)}</i>"
                     )},
                     files={"document": ("Post_Export.txt", document, "text/plain")},
                     timeout=(5.0, 60.0),
@@ -8784,7 +8702,7 @@ def _export_database_data(uid, chat_id):
             pending = getattr(TG_LOCAL, "pending_command", None)
             if exported and pending and pending.get("prompt_first"):
                 _retire_after_reply(uid, exported, pending, False)
-            print(f"DATABASE EXPORT SUCCESS uid={uid} drafts={len(drafts)} reminders={len(reminders)} bytes={len(content.encode('utf-8'))}", flush=True)
+            print(f"DATABASE EXPORT SUCCESS uid={uid} drafts={len(drafts)} bytes={len(content.encode('utf-8'))}", flush=True)
             return True
         finally:
             try:
@@ -8795,280 +8713,6 @@ def _export_database_data(uid, chat_id):
         print(f"DATABASE EXPORT ERROR uid={uid}: {exc}", flush=True)
         tg("sendMessage", {"chat_id": chat_id, "text": "The export failed. Check the logs or try again later."})
         return False
-
-
-def _alarm_owner(uid):
-    return BOT_WIDE_OWNER_ID if is_admin(uid) else int(uid)
-
-
-def _alarm_queue_sync(alarm):
-    if not supabase or not isinstance(alarm,dict):
-        return False
-    alarm_id=str(alarm.get("alarm_id") or "")
-    if not alarm_id:
-        return False
-    tasks=supabase.db[_scheduled_task_queue.COLLECTION]
-    tasks.delete_many({"task_type":"alarm_reminder","payload.alarm_id":alarm_id,"status":"queued"})
-    if not alarm.get("enabled") or not alarm.get("next_fire_at"):
-        if not alarm.get("enabled"):
-            deliveries=supabase.db[_alarm_clock.DELIVERIES_COLLECTION]
-            pending=list(deliveries.find({"alarm_id":alarm_id,"pending":True}))
-            grouped={}
-            keys=[]
-            for row in pending:
-                chat=int(row.get("chat_id") or row.get("recipient_id") or 0)
-                mid=int(row.get("message_id") or 0)
-                if chat and mid:
-                    grouped.setdefault(chat,[]).append(mid)
-                if row.get("delivery_key"):
-                    keys.append(str(row["delivery_key"]))
-            for chat, message_ids in grouped.items():
-                for offset in range(0,len(message_ids),100):
-                    tg("deleteMessages",{"chat_id":chat,"message_ids":message_ids[offset:offset+100]})
-            if keys:
-                deliveries.update_many(
-                    {"delivery_key":{"$in":keys},"pending":True},
-                    {"$set":{"pending":False,"acknowledged_at":datetime.now(timezone.utc)}},
-                )
-                tasks.delete_many({"task_type":"alarm_repeat","payload.delivery_key":{"$in":keys},"status":"queued"})
-        return True
-    due=alarm.get("next_fire_at")
-    # Mongo may contain legacy ISO timestamps as strings; normalize safely.
-    if isinstance(due, str):
-        try:
-            due=datetime.fromisoformat(due.replace("Z","+00:00"))
-        except ValueError:
-            print(f"ALARM SCHEDULE SKIP: alarm_id={alarm_id} invalid next_fire_at={due!r}",flush=True)
-            return False
-    if not isinstance(due, datetime):
-        print(f"ALARM SCHEDULE SKIP: alarm_id={alarm_id} unsupported next_fire_at type={type(due).__name__}",flush=True)
-        return False
-    if due.tzinfo is None:
-        due=due.replace(tzinfo=timezone.utc)
-    due=due.astimezone(timezone.utc)
-    key="alarm_"+alarm_id+"_"+str(int(due.timestamp()))
-    payload={"admin_id":int(alarm.get("created_by") or 0),
-             "chat_id":int(alarm.get("notify_chat_id") or alarm.get("created_by") or 0),
-             "alarm_id":alarm_id}
-    _scheduled_task_queue.enqueue(supabase.db,key,"alarm_reminder",payload,available_at=due)
-    SCHEDULED_TASK_WAKE.set()
-    return True
-
-
-def _alarm_api_uid(body):
-    # Permanently disable the removed alarm/reminder feature.
-    return None
-
-
-def _alarm_public_doc(item):
-    return _alarm_clock.public_alarm(item)
-
-
-def _ack_alarm_reminders(uid, chat_id):
-    if not supabase or not uid or int(chat_id or 0) != int(uid):
-        return 0
-    try:
-        deliveries=supabase.db[_alarm_clock.DELIVERIES_COLLECTION]
-        pending=list(deliveries.find({"recipient_id":int(uid),"pending":True}).limit(100))
-        if not pending:
-            return 0
-        message_ids=[int(row.get("message_id") or 0) for row in pending if int(row.get("message_id") or 0)]
-        for offset in range(0,len(message_ids),100):
-            tg("deleteMessages",{"chat_id":int(chat_id),"message_ids":message_ids[offset:offset+100]})
-        keys=[str(row.get("delivery_key") or "") for row in pending if row.get("delivery_key")]
-        deliveries.update_many(
-            {"delivery_key":{"$in":keys},"pending":True},
-            {"$set":{"pending":False,"acknowledged_at":datetime.now(timezone.utc)}},
-        )
-        if keys:
-            supabase.db[_scheduled_task_queue.COLLECTION].delete_many(
-                {"task_type":"alarm_repeat","payload.delivery_key":{"$in":keys},"status":"queued"}
-            )
-        return len(pending)
-    except Exception as exc:
-        print(f"ALARM ACK ERROR uid={uid}: {exc}",flush=True)
-        return 0
-
-
-def _alarm_widget_content(uid):
-    base = str(WEBHOOK_URL or "").rstrip("/")
-    rows = []
-    lines = ["REMINDERS", "━━━━━━━━━━━━━━━━━━"]
-    if not supabase:
-        lines.extend(["", "Reminder storage is temporarily unavailable."])
-    else:
-        try:
-            collection = supabase.db[_alarm_clock.COLLECTION]
-            # One read returns the active reminders; derive both count and
-            # upcoming preview locally instead of issuing a second count query.
-            active = list(collection.find({
-                "owner_id": _alarm_owner(uid), "enabled": True,
-            }).sort("next_fire_at", 1))
-            total = len(active)
-            upcoming = [item for item in active if item.get("next_fire_at")][:4]
-            lines.extend(["", f"Active reminders: {total}", ""])
-            if not upcoming:
-                lines.append("No upcoming reminders. Add a reminder to get started.")
-            for item in upcoming:
-                public = _alarm_public_doc(item)
-                due = item.get("next_fire_at")
-                try:
-                    due_text = due.astimezone(_alarm_clock._zone(public["timezone"])).strftime("%a, %d %b · %I:%M %p")
-                except Exception:
-                    due_text = "Time set"
-                kind = "ANIME RELEASE" if public.get("kind") == "anime" else "REMINDER"
-                title = html_lib.escape(public.get("title") or "Reminder")
-                lines.append(f"<b>{kind} · {title}</b>")
-                if public.get("kind") == "anime":
-                    details = " · ".join(x for x in (public.get("episode"), public.get("platform")) if x)
-                    if details:
-                        lines.append(html_lib.escape(details))
-                lines.append(html_lib.escape(due_text))
-                lines.append("")
-                if base and public.get("alarm_id"):
-                    rows.append([btn("EDIT · " + (public.get("title") or "Reminder")[:18], web_app=base + "/alarm-clock?alarm_id=" + public["alarm_id"])])
-        except Exception as exc:
-            print(f"ALARM CHAT WIDGET ERROR uid={uid}: {exc}", flush=True)
-            lines.extend(["", "Could not load reminders right now. Please refresh."])
-    if base.startswith("https://"):
-        rows.insert(0, [
-            btn("OPEN ALARM WIDGET", web_app=base + "/alarm-clock"),
-            btn("ADD REMINDER", web_app=base + "/alarm-clock?new=anime"),
-        ])
-    rows.append([btn("REFRESH", "alarm_widget"), btn("BACK", "root")])
-    return "\n".join(lines), rows
-
-
-def alarm_widget(uid, chat_id, mid=None):
-    if not is_admin(uid):
-        return False
-    text, rows = _alarm_widget_content(uid)
-    if mid:
-        return edit(chat_id, mid, text, rows, uid=uid)
-    return command_panel_send(uid, chat_id, text, rows)
-
-
-@app.get("/alarm-clock")
-def alarm_clock_page():
-    page=Path(__file__).parent / "features" / "alarm_clock.html"
-    if not page.is_file():
-        return "Alarm Clock is not installed",404
-    response=send_file(str(page),mimetype="text/html",max_age=0)
-    response.headers["Cache-Control"]="no-store, no-cache, must-revalidate"
-    response.headers["X-Content-Type-Options"]="nosniff"
-    response.headers["Referrer-Policy"]="no-referrer"
-    response.headers["Permissions-Policy"]="camera=(), microphone=(), geolocation=()"
-    response.headers["Content-Security-Policy"]="default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' https://*.animethemes.moe; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'"
-    return response
-
-
-@app.post("/api/alarms/list")
-def alarm_api_list():
-    body=request.get_json(silent=True) or {}
-    uid=_alarm_api_uid(body)
-    if not uid:
-        return jsonify(ok=False,error="Telegram session invalid or access denied."),401
-    if not supabase:
-        return jsonify(ok=False,error="Alarm storage is unavailable."),503
-    try:
-        _alarm_clock.ensure_indexes(supabase.db)
-        items=list(supabase.db[_alarm_clock.COLLECTION].find({"owner_id":_alarm_owner(uid)}).sort([("enabled",-1),("next_fire_at",1)]).limit(200))
-        return jsonify(ok=True,alarms=[_alarm_public_doc(item) for item in items],timezone=str(body.get("timezone") or "Asia/Kolkata"))
-    except Exception as exc:
-        print(f"ALARM LIST ERROR uid={uid}: {exc}",flush=True)
-        return jsonify(ok=False,error="Could not load reminders."),500
-
-
-@app.post("/api/alarms/save")
-def alarm_api_save():
-    body=request.get_json(silent=True) or {}
-    uid=_alarm_api_uid(body)
-    if not uid:
-        return jsonify(ok=False,error="Telegram session invalid or access denied."),401
-    if not supabase:
-        return jsonify(ok=False,error="Alarm storage is unavailable."),503
-    try:
-        _alarm_clock.ensure_indexes(supabase.db)
-        alarm=_alarm_clock.save_alarm(supabase.db,uid,body.get("alarm") or {})
-        _alarm_queue_sync(alarm)
-        return jsonify(ok=True,alarm=_alarm_public_doc(alarm))
-    except ValueError as exc:
-        return jsonify(ok=False,error=str(exc)),400
-    except Exception as exc:
-        print(f"ALARM SAVE ERROR uid={uid}: {exc}",flush=True)
-        return jsonify(ok=False,error="Could not save this reminder."),500
-
-
-@app.post("/api/alarms/toggle")
-def alarm_api_toggle():
-    body=request.get_json(silent=True) or {}
-    uid=_alarm_api_uid(body)
-    if not uid:
-        return jsonify(ok=False,error="Telegram session invalid or access denied."),401
-    if not supabase:
-        return jsonify(ok=False,error="Alarm storage is unavailable."),503
-    try:
-        alarm=_alarm_clock.toggle_alarm(supabase.db,uid,str(body.get("alarm_id") or ""),bool(body.get("enabled")))
-        if not alarm:
-            return jsonify(ok=False,error="Reminder not found."),404
-        _alarm_queue_sync(alarm)
-        return jsonify(ok=True,alarm=_alarm_public_doc(alarm))
-    except ValueError as exc:
-        return jsonify(ok=False,error=str(exc)),400
-    except Exception as exc:
-        print(f"ALARM TOGGLE ERROR uid={uid}: {exc}",flush=True)
-        return jsonify(ok=False,error="Could not update this reminder."),500
-
-
-@app.post("/api/alarms/delay")
-def alarm_api_delay():
-    body = request.get_json(silent=True) or {}
-    uid = _alarm_api_uid(body)
-    if not uid:
-        return jsonify(ok=False, error="Telegram session invalid or access denied."), 401
-    if not supabase:
-        return jsonify(ok=False, error="Alarm storage is unavailable."), 503
-    try:
-        alarm = _alarm_clock.delay_alarm(
-            supabase.db, uid, str(body.get("alarm_id") or ""), body.get("delay_minutes")
-        )
-        if not alarm:
-            return jsonify(ok=False, error="Reminder not found."), 404
-        _alarm_queue_sync(alarm)
-        return jsonify(ok=True, alarm=_alarm_public_doc(alarm))
-    except ValueError as exc:
-        return jsonify(ok=False, error=str(exc)), 400
-    except Exception as exc:
-        print(f"ALARM DELAY ERROR uid={uid}: {exc}", flush=True)
-        return jsonify(ok=False, error="Could not delay this reminder."), 500
-
-
-@app.post("/api/alarms/delete")
-def alarm_api_delete():
-    body=request.get_json(silent=True) or {}
-    uid=_alarm_api_uid(body)
-    if not uid:
-        return jsonify(ok=False,error="Telegram session invalid or access denied."),401
-    if not supabase:
-        return jsonify(ok=False,error="Alarm storage is unavailable."),503
-    alarm_id=str(body.get("alarm_id") or "")
-    try:
-        deleted=_alarm_clock.delete_alarm(supabase.db,uid,alarm_id)
-        tasks=supabase.db[_scheduled_task_queue.COLLECTION]
-        tasks.delete_many({"task_type":"alarm_reminder","payload.alarm_id":alarm_id,"status":"queued"})
-        deliveries=supabase.db[_alarm_clock.DELIVERIES_COLLECTION]
-        for pending in deliveries.find({"alarm_id":alarm_id,"pending":True}):
-            mid=int(pending.get("message_id") or 0)
-            if mid:
-                tg("deleteMessage",{"chat_id":int(pending.get("chat_id") or pending.get("recipient_id") or 0),"message_id":mid})
-            delivery_key=str(pending.get("delivery_key") or "")
-            deliveries.update_one({"delivery_key":delivery_key,"pending":True},{"$set":{"pending":False,"acknowledged_at":datetime.now(timezone.utc)}})
-            if delivery_key:
-                tasks.delete_many({"task_type":"alarm_repeat","payload.delivery_key":delivery_key,"status":"queued"})
-        return jsonify(ok=True,deleted=bool(deleted))
-    except Exception as exc:
-        print(f"ALARM DELETE ERROR uid={uid}: {exc}",flush=True)
-        return jsonify(ok=False,error="Could not delete this reminder."),500
 
 
 @app.get("/post-editor")
@@ -9762,212 +9406,6 @@ def _process_scheduled_tasks_once(max_tasks=100):
                             raise RuntimeError(description)
                 _scheduled_task_queue.complete(supabase.db, key, token)
                 print(f"SHARED TASK DONE type=delete_messages key={key} worker={worker_id}", flush=True)
-            elif task.get("task_type") == "alarm_reminder":
-                alarm_id = str(payload.get("alarm_id") or "")
-                alarm = supabase.db[_alarm_clock.COLLECTION].find_one({
-                    "alarm_id": alarm_id, "owner_id": BOT_WIDE_OWNER_ID
-                })
-                now = datetime.now(timezone.utc)
-                due = alarm.get("next_fire_at") if isinstance(alarm, dict) else None
-                if not alarm or not alarm.get("enabled") or not due:
-                    _scheduled_task_queue.complete(supabase.db, key, token, {"skipped": True})
-                    continue
-                if isinstance(due, str):
-                    due = datetime.fromisoformat(due.replace('Z', '+00:00'))
-                if not isinstance(due, datetime):
-                    raise TypeError('alarm next_fire_at must be datetime or ISO string')
-                if due.tzinfo is None:
-                    due = due.replace(tzinfo=timezone.utc)
-                due = due.astimezone(timezone.utc)
-                if due > now + timedelta(seconds=3):
-                    _scheduled_task_queue.complete(supabase.db, key, token, {"stale": True})
-                    _alarm_queue_sync(alarm)
-                    continue
-
-                # Never deliver release reminders that missed their window by more than 5 minutes.
-                # Restart/retry catch-up should advance the schedule, not spam stale releases.
-                lateness = (now - due).total_seconds()
-                if lateness > 300:
-                    advanced = _alarm_clock.advance_after_fire(alarm, now)
-                    updates = {"enabled": bool(advanced.get("enabled")), "next_fire_at": advanced.get("next_fire_at"),
-                               "updated_at": now, "completed_at": advanced.get("completed_at"), "delayed": False,
-                               "last_skipped_at": now, "last_skipped_due_at": due}
-                    if "episode_number" in advanced:
-                        updates["episode_number"] = advanced["episode_number"]
-                        updates["episode"] = advanced["episode"]
-                    supabase.db[_alarm_clock.COLLECTION].update_one(
-                        {"alarm_id": alarm_id, "owner_id": BOT_WIDE_OWNER_ID, "next_fire_at": due}, {"$set": updates})
-                    _scheduled_task_queue.complete(supabase.db, key, token, {"skipped": "overdue", "lateness_seconds": int(lateness)})
-                    if advanced.get("enabled") and advanced.get("next_fire_at"):
-                        refreshed = supabase.db[_alarm_clock.COLLECTION].find_one({"alarm_id": alarm_id, "owner_id": BOT_WIDE_OWNER_ID})
-                        _alarm_queue_sync(refreshed)
-                    print(f"ALARM SKIPPED OVERDUE id={alarm_id} lateness_seconds={int(lateness)}", flush=True)
-                    continue
-
-                title = str(alarm.get("title") or "Reminder")[:80]
-                note = str(alarm.get("note") or "")[:500]
-                if str(alarm.get("kind") or "general") == "anime":
-                    anime_name = str(alarm.get("anime_title") or title)[:120]
-                    season_label = str(alarm.get("season_label") or "").strip()[:80]
-                    episode = str(alarm.get("episode") or "")[:40]
-                    platform = str(alarm.get("platform") or "")[:80]
-                    local_due = due.astimezone(ZoneInfo(str(alarm.get("timezone") or "Asia/Kolkata")))
-                    release_text = local_due.strftime("%d %b %Y · %I:%M %p") + " Kolkata (IST)"
-                    body = "ANIME RELEASE REMINDER\n" + anime_name
-                    if season_label:
-                        body += "\n" + season_label
-                    if episode:
-                        body += " · " + episode
-                    body += "\nRelease: " + release_text
-                    if platform:
-                        body += "\nPlatform: " + platform
-                    if note:
-                        body += "\n\n" + note
-                else:
-                    body = "REMINDER\n" + title + (("\n\n" + note) if note else "")
-
-                markup = None
-
-                # One shared reminder record is delivered to every configured owner.
-                # Receipts let failed jobs retry only owners who have not received it.
-                recipients = sorted(OWNER_IDS) or [int(alarm.get("created_by") or 0)]
-                _alarm_clock.ensure_indexes(supabase.db)
-                deliveries = supabase.db[_alarm_clock.DELIVERIES_COLLECTION]
-                due_key = str(int(due.timestamp()))
-                delivery_failures = []
-                for recipient_id in recipients:
-                    if not recipient_id:
-                        continue
-                    delivery_key = alarm_id + ":" + due_key + ":" + str(recipient_id)
-                    previous=deliveries.find_one({"delivery_key":delivery_key})
-                    if previous and (previous.get("pending") or previous.get("acknowledged_at")):
-                        continue
-                    # Never send another copy while the previous occurrence is
-                    # still waiting for the user. A new alert is allowed only
-                    # after Uploaded/Dismiss is pressed, or after a snooze timer
-                    # has elapsed and delivered its single replacement message.
-                    outstanding=deliveries.find_one({
-                        "alarm_id":alarm_id,
-                        "recipient_id":int(recipient_id),
-                        "$or":[
-                            {"pending":True},
-                            {"snoozed_until":{"$gt":now}},
-                            {"snooze_delivery_started_at":{"$exists":True}},
-                        ],
-                    })
-                    if outstanding:
-                        print(
-                            f"ALARM DELIVERY SUPPRESSED id={alarm_id} recipient={recipient_id} "
-                            f"reason=previous_alert_not_acknowledged",
-                            flush=True,
-                        )
-                        continue
-                    callback_token=hashlib.sha1(delivery_key.encode("utf-8")).hexdigest()[:24]
-                    markup={"inline_keyboard":[[
-                        {"text":"Snooze 30 min","callback_data":"alarm_snooze:"+callback_token},
-                        {"text":"Uploaded","callback_data":"alarm_uploaded:"+callback_token},
-                    ]]}
-                    result = tg("sendMessage", {
-                        "chat_id": int(recipient_id), "text": body, "reply_markup": markup
-                    })
-                    if not result.get("ok"):
-                        delivery_failures.append(
-                            str(recipient_id) + ": " +
-                            str(result.get("description") or "Telegram rejected the message")
-                        )
-                        continue
-                    deliveries.update_one(
-                        {"delivery_key": delivery_key},
-                        {"$set": {
-                            "alarm_id": alarm_id, "due_at": due, "owner_id": int(recipient_id), "recipient_id":int(recipient_id),
-                            "chat_id":int(recipient_id),"message_id":int((result.get("result") or {}).get("message_id") or 0),
-                            "callback_token":callback_token,"pending":True,"body":body,
-                            "created_at": datetime.now(timezone.utc),
-                        }},
-                        upsert=True,
-                    )
-                if delivery_failures:
-                    raise RuntimeError("Reminder delivery retry needed: " + "; ".join(delivery_failures))
-
-                advanced = _alarm_clock.advance_after_fire(alarm, now)
-                updates = {
-                    "enabled": bool(advanced.get("enabled")),
-                    "next_fire_at": advanced.get("next_fire_at"),
-                    "last_fired_at": now, "updated_at": now,
-                    "completed_at": advanced.get("completed_at"), "delayed": False,
-                }
-                if "episode_number" in advanced:
-                    updates["episode_number"] = advanced["episode_number"]
-                    updates["episode"] = advanced["episode"]
-                supabase.db[_alarm_clock.COLLECTION].update_one(
-                    {"alarm_id": alarm_id, "owner_id": BOT_WIDE_OWNER_ID, "next_fire_at": due},
-                    {"$set": updates},
-                )
-                _scheduled_task_queue.complete(supabase.db, key, token, {"delivered_to": recipients})
-                if advanced.get("enabled") and advanced.get("next_fire_at"):
-                    refreshed = supabase.db[_alarm_clock.COLLECTION].find_one({
-                        "alarm_id": alarm_id, "owner_id": BOT_WIDE_OWNER_ID
-                    })
-                    _alarm_queue_sync(refreshed)
-                print(f"ALARM DELIVERED id={alarm_id} owners={len(recipients)}", flush=True)
-            elif task.get("task_type") == "alarm_snooze":
-                delivery_key=str(payload.get("delivery_key") or "")
-                deliveries=supabase.db[_alarm_clock.DELIVERIES_COLLECTION]
-                now=datetime.now(timezone.utc)
-                record=deliveries.find_one({
-                    "delivery_key":delivery_key,
-                    "pending":False,
-                    "snoozed_until":{"$lte":now},
-                })
-                if not record:
-                    _scheduled_task_queue.complete(supabase.db,key,token,{"cancelled":True})
-                    continue
-                chat_id=int(record.get("chat_id") or payload.get("chat_id") or 0)
-                callback_token=str(record.get("callback_token") or hashlib.sha1(delivery_key.encode("utf-8")).hexdigest()[:24])
-                body=str(record.get("body") or "REMINDER")
-                markup={"inline_keyboard":[[
-                    {"text":"Snooze 30 min","callback_data":"alarm_snooze:"+callback_token},
-                    {"text":"Uploaded","callback_data":"alarm_uploaded:"+callback_token},
-                ]]}
-                # Claim the elapsed snooze before sending. This prevents a
-                # retried worker from delivering the same snooze twice.
-                claim_snooze=deliveries.update_one(
-                    {
-                        "delivery_key":delivery_key,
-                        "pending":False,
-                        "snoozed_until":{"$lte":now},
-                        "snooze_delivery_started_at":{"$exists":False},
-                    },
-                    {"$set":{"snooze_delivery_started_at":now}},
-                )
-                if getattr(claim_snooze,"modified_count",0)!=1:
-                    _scheduled_task_queue.complete(supabase.db,key,token,{"already_claimed":True})
-                    continue
-                result=tg("sendMessage",{"chat_id":chat_id,"text":body,"reply_markup":markup})
-                if not result.get("ok"):
-                    deliveries.update_one(
-                        {
-                            "delivery_key":delivery_key,
-                            "pending":False,
-                            "snoozed_until":{"$lte":now},
-                            "snooze_delivery_started_at":{"$exists":True},
-                        },
-                        {"$unset":{"snooze_delivery_started_at":""}},
-                    )
-                    raise RuntimeError(str(result.get("description") or "Snoozed reminder delivery failed"))
-                new_mid=int((result.get("result") or {}).get("message_id") or 0)
-                saved=deliveries.update_one(
-                    {"delivery_key":delivery_key,"pending":False,"snoozed_until":{"$lte":now}},
-                    {"$set":{"message_id":new_mid,"pending":True,"last_snoozed_at":now},
-                     "$unset":{"snoozed_until":"","snooze_delivery_started_at":""}},
-                )
-                if getattr(saved,"modified_count",0)!=1:
-                    if new_mid:
-                        tg("deleteMessage",{"chat_id":chat_id,"message_id":new_mid})
-                    _scheduled_task_queue.complete(supabase.db,key,token,{"cancelled_during_send":True})
-                    continue
-                _scheduled_task_queue.complete(supabase.db,key,token,{"message_id":new_mid})
-                print(f"ALARM SNOOZE DELIVERED key={delivery_key} chat={chat_id}",flush=True)
             else:
                 raise ValueError("unsupported scheduled task type")
             processed += 1
@@ -10025,8 +9463,7 @@ def _start_scheduled_task_worker():
 
 
 
-def _initialize_alarm_schedule():
-    # Alarm/reminder scheduling is retired. Keep the generic worker for transient message cleanup only.
+def _initialize_cleanup_schedule():
     if supabase:
         try:
             _scheduled_task_queue.ensure_indexes(supabase.db)
@@ -10042,7 +9479,7 @@ def _initialize_background_services():
     # MongoDB schedule/index seeding can be slow or temporarily blocked.
     # Never let that delay webhook registration or stop Telegram replies.
     try:
-        _initialize_alarm_schedule()
+        _initialize_cleanup_schedule()
     except Exception as exc:
         print(f"BACKGROUND SCHEDULE INIT ERROR: {type(exc).__name__}: {exc}", flush=True)
         traceback.print_exc()

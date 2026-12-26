@@ -1,8 +1,7 @@
-"""Mongo-backed Drafts/Reminders with transient in-memory support tables.
+"""Mongo-backed Drafts with transient in-memory support tables.
 
 Only two physical MongoDB collections are ever used:
   * drafts   (legacy logical table b2_post_drafts)
-  * reminders (legacy logical table b2_alarms)
 
 Every other legacy table/collection is served from process memory and is never
 created in MongoDB. Those transient records reset when the bot process restarts.
@@ -292,8 +291,8 @@ class _DatabaseRouter:
     def __init__(self, mongo_db):
         self._mongo_db = mongo_db
         self._memory_db = _MemoryDatabase()
-        self._aliases = {"b2_post_drafts": "drafts", "b2_alarms": "reminders"}
-        self._durable_collections = {"drafts", "reminders", "process_cancel_fences"}
+        self._aliases = {"b2_post_drafts": "drafts"}
+        self._durable_collections = {"drafts", "process_cancel_fences"}
 
     def __getitem__(self, name):
         physical = self._aliases.get(name, name)
@@ -430,7 +429,7 @@ class MongoQuery:
 
 
 class MongoStorage:
-    """Only drafts/reminders persist; all other bot state is transient."""
+    """Only drafts persist; all other bot state is transient."""
     def __init__(self, uri, database):
         if not uri:
             raise ValueError("MONGODB_URI is required")
@@ -455,7 +454,6 @@ class MongoStorage:
                 return
             indexes = (
                 ("drafts", [("id", ASCENDING)], "uniq_draft_id"),
-                ("reminders", [("alarm_id", ASCENDING)], "uniq_reminder_alarm_id"),
                 ("process_cancel_fences", [("uid", ASCENDING)], "uniq_process_cancel_fence_uid"),
             )
             for collection, keys, name in indexes:
