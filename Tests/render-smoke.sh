@@ -2,7 +2,7 @@
 # Use no bot token, database or live webhook in this test.
 set -eu
 probe() {
-  curl --silent --show-error --fail --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:18235/health
+  curl --silent --show-error --fail --retry 15 --retry-all-errors --retry-delay 1 http://127.0.0.1:18235/health
   test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18235/webhook)" = 403
 }
 if [ "$1" = native ]; then
