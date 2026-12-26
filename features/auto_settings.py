@@ -442,13 +442,14 @@ def _act(ui, uid, state, action):
         return _export(ui, uid)
     if op == "pick":
         hint = ("Select the File Bot output channel" if k == "links_channel" else "Select a destination channel or group")
-        _panel(ui, uid, state, "field", label(k),
-               hint + ". You can also forward a post or send a chat link or ID.",
-               [[("Back", "field:" + k)]])
+        result = ui.picker_prompt(uid, state["mid"], html.escape(label(k).upper() + "\n\n" + hint +
+                                  ". You can also forward a post or send a chat link or ID."))
+        config.require(result.get("ok"), "Could not open the destination selector.")
+        state.update(actions={}, screen="field")
         state.update(waiting="pick", picker=True, index=arg)
         for key in ("destination_request_ids", "request_ids", "request_id", "prompt_id"):
             state.pop(key, None)
-        data = destination_picker.keyboard(state, confirm=False)
+        data = destination_picker.keyboard(state, confirm=False, controls=(destination_picker.BACK,))
         result = destination_picker.open_keyboard(ui.tg, uid, data)
         if result.get("ok"):
             state["prompt_id"] = result["result"]["message_id"]
@@ -627,6 +628,8 @@ def message(ui, msg, command):
         ):
             return
         ui._track_transient(uid, msg["message_id"])
+        if state.get("picker") and msg.get("text") == destination_picker.BACK and not ui._forwarded(msg):
+            return _show(ui, uid, state, "field")
         _read_input(ui, uid, state, msg)
     except ValueError as exc:
         ui.send(uid, html.escape(str(exc)[:240]))

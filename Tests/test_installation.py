@@ -57,8 +57,10 @@ class Installation(ChatHarness):
         self.message(1, text="/change_settings")
         self.tap(401, "cfg:edit:change:change_chats")
         anchor = bot.PICKER_ANCHORS[self.uid]
+        self.assertNotIn("inline_keyboard", str(self.calls[-2:]))
+        self.assertIn("❮❮ ʙᴀᴄᴋ", str(self.calls[-1]))
         self.calls.clear()
-        self.tap(401, "cfg:open:change")
+        self.message(405, text="❮❮ ʙᴀᴄᴋ")
         self.assertNotIn(self.uid, bot.PICKER_ANCHORS)
         self.assertTrue(any(p.get("reply_markup", {}).get("remove_keyboard") for _, p in self.calls))
         self.assertTrue(any(m == "deleteMessage" and p["message_id"] == anchor for m, p in self.calls))

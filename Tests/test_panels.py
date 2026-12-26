@@ -66,7 +66,6 @@ class PostDestinationPromptTests(unittest.TestCase):
             patch.object(bot, "_destination_resolve_names"),
             patch.object(bot, "_destination_targets", return_value=[]),
             patch.object(bot, "_active_panel_for_chat", return_value=(uid, 77)),
-            patch.object(bot, "edit", return_value={"ok": True}) as edit,
             patch.object(bot, "tg", side_effect=fake_tg),
         ):
             draft = {"id": "draft-1", "created_by": uid, "targets": []}
@@ -75,15 +74,15 @@ class PostDestinationPromptTests(unittest.TestCase):
 
         self.assertEqual([method for method, _ in calls].count("sendMessage"), 1)
         prompt_edits = [payload for method, payload in calls if method == "editMessageText"]
-        self.assertEqual(prompt_edits, [])
-        self.assertEqual([call.args[1] for call in edit.call_args_list], [77, 77])
-        self.assertNotIn("Choose Group, Channel, or User", edit.call_args.args[2])
+        self.assertEqual([item["message_id"] for item in prompt_edits], [77, 77])
+        self.assertNotIn("inline_keyboard", str(calls))
+        self.assertNotIn("Choose Group, Channel, or User", prompt_edits[-1]["text"])
         keyboard = next(
             payload["reply_markup"]["keyboard"]
             for method, payload in calls
             if method == "sendMessage"
         )
-        self.assertEqual([[b["text"] for b in row] for row in keyboard], [["Cʜᴀɴɴᴇʟ", "Gʀᴏᴜᴘ"]])
+        self.assertEqual([[b["text"] for b in row] for row in keyboard], [["Cʜᴀɴɴᴇʟ", "Gʀᴏᴜᴘ"], ["ʀᴇᴍᴏᴠᴇ", "❮❮ ʙᴀᴄᴋ"]])
         for button in keyboard[0]:
             self.assertEqual(
                 button["request_chat"]["user_administrator_rights"],

@@ -404,12 +404,14 @@ def callback(ui, uid, mid, data):
         prompt = FIELDS[field][1]
         if state.get("picker"):
             prompt += " Use the picker, forward a post, or send a chat link or ID."
-        result = _panel(ui, uid, mid, FIELDS[field][0], prompt,
-                        [[ui.btn("Back", "cfg:open:" + key)]])
+        if state.get("picker"):
+            result = ui.picker_prompt(uid, mid, html.escape(FIELDS[field][0].upper() + "\n\n" + prompt))
+        else:
+            result = _panel(ui, uid, mid, FIELDS[field][0], prompt, [[ui.btn("Back", "cfg:open:" + key)]])
         if not result.get("ok"):
             return result
         if state.get("picker"):
-            kb = destination_picker.keyboard(state, confirm=False)
+            kb = destination_picker.keyboard(state, confirm=False, controls=(destination_picker.BACK,))
             opened = destination_picker.open_keyboard(ui.tg, uid, kb)
             if not opened.get("ok"):
                 ui.send(uid, "Could not open the picker. Forward a post or send a chat link or ID.")
@@ -453,6 +455,10 @@ def receive(ui, uid, state, msg):
         ui._clear_session(uid)
         return
     field = state["field"]
+    if state.get("picker") and msg.get("text") == destination_picker.BACK and not ui._forwarded(msg):
+        ui._dismiss_native_reply_keyboard(uid)
+        ui.tg("deleteMessage", {"chat_id": uid, "message_id": msg["message_id"]})
+        return show(ui, uid, state["page"], mid)
     try:
         with _LOCK:
             if field in CHAT_LIMITS:
@@ -461,6 +467,8 @@ def receive(ui, uid, state, msg):
             else:
                 save(ui, field, parse(ui, field, msg))
     except ValueError as exc:
+        if state.get("picker"):
+            return ui.picker_prompt(uid, mid, html.escape(str(exc)))
         return _panel(ui, uid, mid, FIELDS[field][0], str(exc),
                       [[ui.btn("Back", "cfg:open:" + state["page"])]])
     if state.get("picker"):

@@ -187,14 +187,13 @@ def _users_picker(max_quantity=10):
 
 def _chat_picker():
     return destination_picker.keyboard(
-        {"request_ids": {"channel": _CHANNEL_REQUEST_ID, "group": _GROUP_REQUEST_ID}}, bot_member=False)
+        {"request_ids": {"channel": _CHANNEL_REQUEST_ID, "group": _GROUP_REQUEST_ID}}, bot_member=False, controls=(destination_picker.BACK,))
 
 
 def _show_targets(tg, uid, state, notice):
     names = [item["chat_title"] for item in state.get("chat_targets", [])]
     text = notice + "".join(f"\n{i}. {name}" for i, name in enumerate(names, 1))
-    payload = {"chat_id": uid, "text": text, "reply_markup": {"inline_keyboard": [
-        [{"text": "Back", "callback_data": "addadmin_recipients"}]]}}
+    payload = {"chat_id": uid, "text": text, "_ui_picker": True}
     mid = state.get("prompt_id")
     result = tg("editMessageText", dict(payload, message_id=mid)) if mid else tg("sendMessage", payload)
     if result.get("ok"):
@@ -365,6 +364,9 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _remove(tg, cid, mid)
             return True
 
+        if state.get("step") == "chat_picker" and text == destination_picker.BACK and not msg.get("forward_origin"):
+            _remove(tg, cid, mid)
+            return _return_to_recipients(tg, uid, state)
         if state.get("step") == "chat_picker" and _normalize_action_text(text) == "confirm":
             _remove(tg, cid, mid)
             return _confirm_destinations(tg, uid, state)
@@ -457,6 +459,15 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
     return False
 
+def _return_to_recipients(tg, uid, state):
+    if destination_picker.dismiss(tg, uid, state):
+        mid = state.get("prompt_id")
+        _state_save(uid, {"step": "recipients", "prompt_id": mid})
+        tg("editMessageText", {"chat_id": uid, "message_id": mid,
+            "text": "Send up to 25 Telegram usernames, separated by commas or line breaks."})
+    return True
+
+
 def handle_callback(cq, tg, is_admin, admin_ids, answer_callback):
     """Handle addadmin review inline-button actions."""
     uid = int((cq.get("from") or {}).get("id") or 0)
@@ -470,13 +481,7 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer_callback):
         if state and state.get("prompt_id") and state["prompt_id"] != message.get("message_id"):
             return True
         if data == "addadmin_recipients" and state and state["step"] == "chat_picker":
-            destination_picker.dismiss(tg, uid, state)
-            mid = state.get("prompt_id")
-            _state_save(uid, {"step": "recipients", "prompt_id": mid})
-            tg("editMessageText", {"chat_id": uid, "message_id": mid,
-                "text": "Send up to 25 Telegram usernames, separated by commas or line breaks.",
-                "reply_markup": {"inline_keyboard": []}})
-            return True
+            return _return_to_recipients(tg, uid, state)
         if not state or state.get("step") != "confirm" or data == "addadmin_recipients":
             answer_callback(cq.get("id"), "This confirmation has expired.", True); return True
         message = cq.get("message") or {}

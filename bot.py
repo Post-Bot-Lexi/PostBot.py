@@ -480,7 +480,7 @@ def tg(method, payload=None):
                 return {"ok": True, "result": True}
             payload["message_ids"] = ids
 
-    payload.pop("_ui_picker", None)
+    picker_prompt = payload.pop("_ui_picker", False)
     closing = (ui and method == "sendMessage" and (payload.get("reply_markup") or {}).get("remove_keyboard")
                and payload.get("text") in {"", destination_picker.INVISIBLE, "...", "Keyboard dismissed."})
     if closing:
@@ -538,7 +538,7 @@ def tg(method, payload=None):
             method = "editMessageText"
             payload["message_id"] = panel_id
             mid = panel_id
-        elif not is_page and mid and mid == panel_id and getattr(TG_LOCAL, "feature_title", "") != "ADDADMIN":
+        elif not picker_prompt and not is_page and mid and mid == panel_id and getattr(TG_LOCAL, "feature_title", "") != "ADDADMIN":
             # A status/validation result cannot consume an interactive panel.
             method = "sendMessage"
             payload.pop("message_id", None)
@@ -2804,12 +2804,21 @@ def _dismiss_native_reply_keyboard(chat_id):
 
 
 def _finish_details_workflow(uid, chat_id):
+    if not _dismiss_native_reply_keyboard(chat_id):
+        return False
     _clear_session(uid)
-    _dismiss_native_reply_keyboard(chat_id)
+    return True
+
+
+def picker_prompt(uid, mid, text):
+    if not mid:
+        return command_panel_send(uid, uid, text)
+    return tg("editMessageText", {"chat_id": uid, "message_id": mid, "text": text,
+                                  "parse_mode": "HTML", "_ui_picker": True})
 
 
 def _details_keyboard():
-    return destination_picker.keyboard({"request_id": 78103}, confirm=False, bot_member=False)
+    return destination_picker.keyboard({"request_id": 78103}, confirm=False, bot_member=False, controls=(destination_picker.ACCOUNTS, "ᴍʏ ᴀᴄᴄᴏᴜɴᴛ"))
 
 
 def _details_accounts():
@@ -2817,24 +2826,26 @@ def _details_accounts():
         {"text": label, "request_users": {"request_id": rid, "user_is_bot": bot,
          "max_quantity": 1, "request_name": True, "request_username": True}}
         for label, rid, bot in (("User", 78101, False), ("Bot", 78102, True))
-    ]], "resize_keyboard": True, "is_persistent": True}
+    ], [{"text": destination_picker.BACK}]], "resize_keyboard": True, "is_persistent": True}
 
 
 def _open_details(uid, mid=None, accounts=False):
     text = ("ACCOUNT DETAILS\n\nChoose a Telegram user or bot to view their account details."
             if accounts else "CHAT DETAILS\n\nChoose a channel or group, forward a post, or send a chat link or ID.")
-    rows = ([[btn("Back", "details:chats")]] if accounts else [[btn("User or Bot Details", "details:accounts")]])
-    if mid:
-        result = edit(uid, mid, text, rows, uid=uid)
-    else:
-        result = command_panel_send(uid, uid, text, rows)
+    result = picker_prompt(uid, mid, text)
     if result.get("ok"):
         _set_session(uid, {"flow": "details", "step": "accounts" if accounts else "select", "request_id": 78103})
         return destination_picker.open_keyboard(tg, uid, _details_accounts() if accounts else _details_keyboard())
 
 
-def _details_copy_markup(value):
-    return {"inline_keyboard": [[{"text": "Copy " + str(value), "copy_text": {"text": str(value)}}]]}
+def _details_result(chat_id, lines, value, parent):
+    rows = [[{"text": "ᴄᴏᴘʏ ɪᴅ", "copy_text": {"text": str(value)}}], [btn("Back", parent)]]
+    active = _active_panel_for_chat(chat_id)
+    text = "\n".join(lines)
+    if active and active[0] == chat_id:
+        return edit(chat_id, active[1], text, rows, uid=chat_id)
+    return command_panel_send(chat_id, chat_id, text, rows, direct=False)
+
 
 def _send_details_user(chat_id, user):
     user = dict(user or {})
@@ -2847,7 +2858,7 @@ def _send_details_user(chat_id, user):
     lines = ["<b>" + heading + "</b>", "", "🆔 <b>ID:</b> <code>" + _html_escape(uid) + "</code>"]
     if username: lines.append("🔗 <b>Username:</b> @" + _html_escape(username))
     lines.append("📝 <b>Name:</b> " + _html_escape(name))
-    return tg("sendMessage", {"chat_id": chat_id, "text": chr(10).join(lines), "parse_mode": "HTML", "reply_markup": _details_copy_markup(uid)})
+    return _details_result(chat_id, lines, uid, "details:accounts")
 
 def _send_details_chat(chat_id, shared, kind):
     target = (shared or {}).get("chat_id")
@@ -2861,7 +2872,7 @@ def _send_details_chat(chat_id, shared, kind):
     lines = [heading, "", "🆔 <b>ID:</b> <code>" + _html_escape(target) + "</code>"]
     if username: lines.append("🔗 <b>Username:</b> @" + _html_escape(username))
     lines.append("📝 <b>Title:</b> " + _html_escape(title))
-    return tg("sendMessage", {"chat_id": chat_id, "text": chr(10).join(lines), "parse_mode": "HTML", "reply_markup": _details_copy_markup(target)})
+    return _details_result(chat_id, lines, target, "details:chats")
 def _send_user_details(chat_id, payload, source=""):
     payload = dict(payload or {})
     uid = payload.get("id") or payload.get("user_id") or "—"
@@ -4948,10 +4959,9 @@ def destination_menu(chat_id,mid,d,show_picker=True,notice=""):
         )
     else: summary="No destinations set. Add at least one destination before publishing."
     text = ("<b><u>DESTINATION</u></b>\n\nChoose channels or groups for this post, or send a chat link or ID.\n" + summary)
-    rows = [[btn(f"Remove • {_destination_display_name({'target_type':'user' if item['type']=='user' else 'chat','target':item['id'],'target_name':item.get('title') or ''})}",
-                 f"p_dest_remove:{d['id']}:{index}")] for index, item in enumerate(targets)]
-    rows.append([btn("Back", f"p_open:{d['id']}")])
-    result = edit(chat_id, mid, text, rows)
+    if notice:
+        text += "\n\n" + _html_escape(notice)
+    result = picker_prompt(chat_id, mid, text)
     if show_picker and result.get("ok"):
         _open_post_picker(int(d.get("created_by") or 0), chat_id, d["id"], mid)
     return result
@@ -4964,7 +4974,7 @@ def _open_post_picker(uid, cid, pid, mid):
             and state.get("destination_picker_requests")):
         return True
     ids = destination_picker.request_ids({})
-    markup = destination_picker.keyboard({"request_ids": ids}, confirm=False)
+    markup = destination_picker.keyboard({"request_ids": ids}, confirm=False, controls=(destination_picker.REMOVE, destination_picker.BACK))
     prompt = destination_picker.open_keyboard(tg, cid, markup)
     if not prompt.get("ok"):
         return False
@@ -8241,6 +8251,19 @@ def _process_message_impl(msg):
         _open_details(uid, getattr(TG_LOCAL, "menu_task_mid", None))
         return
     if current_state.get("flow") == "details":
+        accounts = current_state.get("step") == "accounts"
+        if not accounts and not _forwarded(msg) and msg.get("text") == "ᴍʏ ᴀᴄᴄᴏᴜɴᴛ":
+            if _finish_details_workflow(uid, cid):
+                tg("deleteMessage", {"chat_id": uid, "message_id": msg["message_id"]})
+                return _details_result(uid, ["My account", "", "Use the button below to copy your Telegram account ID.", f"<code>{uid}</code>"], uid, "details:chats")
+            return
+        expected = destination_picker.BACK if accounts else destination_picker.ACCOUNTS
+        if not _forwarded(msg) and msg.get("text") == expected:
+            active = _active_panel_for_chat(uid)
+            if active and active[0] == uid:
+                _open_details(uid, active[1], accounts=not accounts)
+                tg("deleteMessage", {"chat_id": uid, "message_id": msg["message_id"]})
+            return
         shared_users = msg.get("users_shared") or {}
         shared_chat = {}
         if current_state.get("step") != "accounts":
@@ -8268,6 +8291,8 @@ def _process_message_impl(msg):
             shared_list = shared_users.get("users") or [
                 {"user_id": shared_id} for shared_id in (shared_users.get("user_ids") or [])
             ]
+            if not _finish_details_workflow(uid, cid):
+                return
             for shared_user in shared_list:
                 if not isinstance(shared_user, dict):
                     continue
@@ -8279,11 +8304,11 @@ def _process_message_impl(msg):
                 if request_id == 78102:
                     shared_user["is_bot"] = True
                 _send_details_user(cid, shared_user)
-            _finish_details_workflow(uid, cid)
             return
         if shared_chat.get("chat_id"):
             req_id = int(shared_chat.get("request_id") or 0)
-            _finish_details_workflow(uid, cid)
+            if not _finish_details_workflow(uid, cid):
+                return
             _send_details_chat(cid, shared_chat, "channel" if req_id == 78103 else "group")
             return
     # /copy_messages owns its destination picker and first/last-message conversation.
@@ -8500,6 +8525,31 @@ def _process_message_impl(msg):
     picker=state.get("destination_picker") or {}
     picker_requests=state.get("destination_picker_requests") or {}
     message_text=str(msg.get("text") or "").strip().lower()
+    if state.get("active_destination_draft") and not _forwarded(msg):
+        pid = str(state["active_destination_draft"])
+        panel_mid = int((_active_panel_for_chat(cid) or (0, 0))[1])
+        if message_text == destination_picker.BACK:
+            message_text = "back"
+        elif message_text == destination_picker.REMOVE or (state.get("remove_index") and message_text.isdecimal()):
+            draft = draft_load(pid, uid)
+            if not draft or not panel_mid:
+                return
+            targets = _destination_targets(draft)
+            notice = "Send the list number of the destination to remove." if targets else "There are no destinations to remove."
+            state["remove_index"] = bool(targets)
+            if message_text.isdecimal() and len(message_text) <= 2 and 1 <= int(message_text) <= len(targets):
+                targets.pop(int(message_text) - 1)
+                _destination_sync_legacy(draft, targets)
+                draft["updated_at"] = time.time()
+                if not draft_save(draft):
+                    return send(uid, "Could not save the destination list. Try again.")
+                state.pop("remove_index", None)
+                notice = "✨ Destination removed."
+            _set_session(uid, state)
+            tg("deleteMessage", {"chat_id": cid, "message_id": msg["message_id"]})
+            return destination_menu(cid, panel_mid, draft, notice=notice)
+        elif state.pop("remove_index", None):
+            _set_session(uid, state)
     if message_text=="back" and state.get("active_destination_draft"):
         pid=str(state.get("active_destination_draft") or "")
         try: tg("deleteMessage",{"chat_id":cid,"message_id":int(msg.get("message_id") or 0)})

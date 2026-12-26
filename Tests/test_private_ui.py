@@ -733,14 +733,32 @@ class UniversalPrivateUI(ChatHarness):
         self.message(1, text="/details")
         sent = [p for m, p in self.calls if m == "sendMessage"]
         self.assertEqual(len(sent), 2)
-        self.assertNotIn("keyboard", sent[0]["reply_markup"])
+        self.assertNotIn("reply_markup", sent[0])
         self.assertEqual(sent[1]["text"], "<i>Select a option below.👇</i>")
         self.assertEqual([b["text"] for row in sent[1]["reply_markup"]["keyboard"] for b in row],
-                         ["Cʜᴀɴɴᴇʟ", "Gʀᴏᴜᴘ"])
-        self.tap(401, "details:accounts")
-        self.assertEqual(self.back(self.calls[-2][1]), ["details:chats"])
-        self.assertIn("request_users", str(self.calls[-1]))
-        self.assertNotIn("request_chat", str(self.calls[-1]))
+                         ["Cʜᴀɴɴᴇʟ", "Gʀᴏᴜᴘ", "ᴜꜱᴇʀ ᴏʀ ʙᴏᴛ", "ᴍʏ ᴀᴄᴄᴏᴜɴᴛ"])
+        for mid, label, request in [(405, "ᴜꜱᴇʀ ᴏʀ ʙᴏᴛ", "request_users"), (410, "❮❮ ʙᴀᴄᴋ", "request_chat")]:
+            self.calls.clear()
+            self.message(mid, text=label)
+            edits = [p for m, p in self.calls if m == "editMessageText"]
+            self.assertEqual([p["message_id"] for p in edits], [401])
+            self.assertNotIn("inline_keyboard", str(self.calls))
+            opened = [p for m, p in self.calls if m == "sendMessage"]
+            self.assertEqual(len(opened), 1)
+            self.assertIn(request, str(opened[0]))
+            if request == "request_users":
+                self.assertIn("❮❮ ʙᴀᴄᴋ", str(opened[0]))
+                self.assertNotIn("request_chat", str(opened[0]))
+
+    def test_my_account_closes_keyboard_before_copy_panel(self):
+        self.message(1, text="/details")
+        self.calls.clear()
+        self.message(405, text="ᴍʏ ᴀᴄᴄᴏᴜɴᴛ")
+        close = next(i for i, (_, p) in enumerate(self.calls) if p.get("reply_markup", {}).get("remove_keyboard"))
+        result = next(i for i, (m, p) in enumerate(self.calls) if m == "editMessageText" and "copy_text" in str(p))
+        self.assertLess(close, result)
+        self.assertEqual(self.calls[result][1]["message_id"], 401)
+        self.assertEqual(self.back(self.calls[result][1]), ["details:chats"])
 
     def test_queue_ids_are_excluded_from_unrelated_page_cleanup(self):
         from core.mongo_storage import _MemoryCollection

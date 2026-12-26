@@ -30,7 +30,12 @@ def request_ids(state):
     return ids
 
 
-def keyboard(state, *, confirm=True, bot_member=True):
+BACK = "❮❮ ʙᴀᴄᴋ"
+ACCOUNTS = "ᴜꜱᴇʀ ᴏʀ ʙᴏᴛ"
+REMOVE = "ʀᴇᴍᴏᴠᴇ"
+
+
+def keyboard(state, *, confirm=True, bot_member=True, controls=()):
     ids = request_ids(state)
     choices = []
     for kind, request_id in ids.items():
@@ -44,6 +49,8 @@ def keyboard(state, *, confirm=True, bot_member=True):
     rows = [choices]
     if confirm:
         rows.append([{"text": "ᴄᴏɴғɪʀᴍ"}])
+    if controls:
+        rows.append([{"text": label} for label in controls])
     return {"keyboard": rows, "resize_keyboard": True, "one_time_keyboard": False, "is_persistent": True}
 
 

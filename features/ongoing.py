@@ -197,6 +197,9 @@ def _edit_or_send_panel(tg, uid, state, text, inline_keyboard=None):
         "parse_mode": "HTML",
         "reply_markup": {"inline_keyboard": inline_keyboard or []},
     }
+    if state.get("step") == "destination" and not inline_keyboard:
+        payload.pop("reply_markup", None)
+        payload["_ui_picker"] = True
     current_id = int(state.get("destination_prompt_id") or 0)
     if current_id:
         result = tg("editMessageText", dict(payload, message_id=current_id))
@@ -471,7 +474,7 @@ def _render_picker_prompt(tg, uid, state, settings, notice):
     return _edit_or_send_panel(
         tg, uid, state,
         _panel_text("ONGOING DESTINATIONS", lines),
-        [[{"text": _small_caps("Back"), "callback_data": "ongoing:destination"}]],
+        None,
     )
 
 
@@ -485,7 +488,7 @@ def _show_picker(tg, uid, state, settings):
     )
     if not result.get("ok"):
         return result
-    anchor = _destination_picker.open_keyboard(tg, uid, _destination_picker.keyboard(state))
+    anchor = _destination_picker.open_keyboard(tg, uid, _destination_picker.keyboard(state, controls=(_destination_picker.BACK,)))
     _track_message(state, anchor, "destination_keyboard_message_id")
     return result
 
@@ -705,7 +708,7 @@ def _handle_config_message(msg, tg, uid, state):
             tg("sendMessage", {"chat_id": uid, "text": str(exc)})
             return True
         shared_chat_id = shared.get("chat_id")
-        normalized = text.casefold().strip()
+        normalized = {_destination_picker.BACK: "back", "ᴄᴏɴғɪʀᴍ": "confirm"}.get(text, text.casefold().strip())
         if normalized in {"confirm", "done"}:
             if mid:
                 try:
