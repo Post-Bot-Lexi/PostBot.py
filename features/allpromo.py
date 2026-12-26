@@ -467,7 +467,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     tg("deleteMessage", {"chat_id": cid, "message_id": mid})
                 except Exception:
                     pass
-            _prompt(tg, uid, state, "✨ Saved {} unique destination(s). Send the message to copy to each chat.".format(len(destinations)))
+            _prompt(tg, uid, state, "✨ Destinations saved · {}\nSend one message to copy to the selected chats. Use /cancel to stop delivery.".format(len(destinations)))
             return True
         if state.get("step") == "message":
             if mid <= 0:
