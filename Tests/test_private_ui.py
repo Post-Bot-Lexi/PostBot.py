@@ -469,7 +469,7 @@ class TaskMessages(ChatHarness):
         self.assertEqual(len(edits), 1)
         method, payload = edits[0]
         self.assertEqual(payload["message_id"], mid)
-        self.assertIn("sᴇɴᴅ ᴛʜᴇ ғɪʀsᴛ sᴏᴜʀᴄᴇ ᴍᴇssᴀɢᴇ.", payload["text"])
+        self.assertIn("Send the first source message", payload["text"])
         rows = payload["reply_markup"]["inline_keyboard"]
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[1][0]["text"], "❮❮ ʙᴀᴄᴋ")
