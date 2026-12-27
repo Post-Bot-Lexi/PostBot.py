@@ -335,7 +335,8 @@ class CopyCheckpointTests(TestCase):
             self.assertEqual(sends, [(-11, i) for i in (1, 2, 3, 4)] + [(-12, i) for i in (1, 2, 3, 3, 4)])
             self.assertEqual(copy_queue.tasks(7), [])
             self.assertEqual([r["message_id"] for r in reports], [101, 101])
-            self.assertEqual(reports[-1]["text"].count("4 copied"), 2)
+            self.assertEqual(reports[-1]["text"], "<i>✨ Copy completed successfully.</i>")
+            self.assertFalse(reports[-1]["reply_markup"]["inline_keyboard"])
 
     def test_cancel_while_owning_retry_prevents_resume(self):
         from features import copy_queue
