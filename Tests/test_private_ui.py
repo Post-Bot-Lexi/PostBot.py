@@ -469,8 +469,10 @@ class TaskMessages(ChatHarness):
         self.assertEqual(len(edits), 1)
         method, payload = edits[0]
         self.assertEqual(payload["message_id"], mid)
-        self.assertIn("Last destination is selected", payload["text"])
-        self.assertFalse(payload["reply_markup"]["inline_keyboard"])
+        self.assertIn("sᴇɴᴅ ᴛʜᴇ ғɪʀsᴛ sᴏᴜʀᴄᴇ ᴍᴇssᴀɢᴇ.", payload["text"])
+        rows = payload["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1][0]["text"], "❮❮ ʙᴀᴄᴋ")
         self.assertEqual(payload["parse_mode"], "HTML")
 
     def test_reopen_copy_forgets_destination(self):
