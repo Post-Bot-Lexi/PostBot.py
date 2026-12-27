@@ -319,7 +319,9 @@ class SettingsUI(ChatHarness):
             self.message(500, text="2")
             self.tap(state["mid"], reset)
             self.message(501, text="/auto_settings")
-        self.assertEqual(len(self.calls), total)
+        sent = [payload for method, payload in self.calls[total:] if method == "sendMessage"]
+        self.assertEqual([msg["text"] for msg in sent], [bot.DEFAULT_NON_USER_MESSAGE] * 2)
+        self.assertFalse(any("reply_markup" in msg for msg in sent))
         self.assertEqual(cfg.load(auto._SETTINGS)["revision"], 0)
 
     def test_editor_buttons_survive_restart_and_reject_stale_controls(self):

@@ -8,9 +8,9 @@ import pytest
 from telethon.errors import FloodWaitError
 
 import bot
-from core import mongo_storage as storage, mtproto_admin, telegram_limits as limits
+from core import mongo_storage as storage, telegram_limits as limits
 from core.mtproto_limits import CoordinatedClient
-from features import (addadmin, allpromo, anime, change, destination_picker, fake,
+from features import (allpromo, anime, change, destination_picker, fake,
                       ongoing, owner_settings, replace_media, scan)
 from ui import formatting
 
@@ -194,7 +194,7 @@ def test_cancel_interrupts_mtproto_worker(monkeypatch):
     monkeypatch.setattr(limits, "gate", gate)
     async def reject(*args, **kwargs):
         raise FloodWaitError(request=None, capture=3600)
-    async def promote(*args):
+    async def request():
         try:
             await CoordinatedClient._call(object.__new__(CoordinatedClient), None, object())
         finally:
@@ -205,18 +205,19 @@ def test_cancel_interrupts_mtproto_worker(monkeypatch):
             await asyncio.sleep(3600)
     monkeypatch.setattr(CoordinatedClient.__bases__[0], "_call", reject)
     monkeypatch.setattr(gate, "wait_async", wait)
-    monkeypatch.setattr(mtproto_admin, "_promote", promote)
-    monkeypatch.setattr(addadmin, "_COLLECTION", storage._MemoryCollection())
-    monkeypatch.setattr(addadmin, "_STATES", {})
-    tg = Mock(return_value=OK)
-    addadmin._start_promotion(tg, UID, {"chat_id": -100123, "user_ids": ["alpha_user"]})
-    try:
-        assert waiting.wait(2)
-        assert gate.remaining("mtproto") > 3500
-    finally:
-        addadmin._state_pop(UID)
-    assert stopped.wait(2)
-    assert UID not in addadmin._RUNNING
+    async def exercise():
+        task = asyncio.create_task(request())
+        try:
+            await asyncio.wait_for(asyncio.to_thread(waiting.wait, 2), 3)
+            assert waiting.is_set()
+            assert gate.remaining("mtproto") > 3500
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert stopped.is_set()
+
+    asyncio.run(exercise())
 
 
 def test_scan_timer_edits_restored_report(monkeypatch):

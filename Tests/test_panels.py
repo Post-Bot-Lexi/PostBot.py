@@ -484,22 +484,13 @@ class PersistentPanelTests(unittest.TestCase):
         self.assertEqual(failed, [])
         self.assertEqual([len(call.args[1]["message_ids"]) for call in tg.call_args_list], [100, 100, 5])
 
-    def test_access_duration_prompt_sets_expected_user_flow(self):
-        with (
-            patch.object(bot, "_panel_uid_for_chat", return_value=12345),
-            patch.object(bot, "_prompt") as prompt,
-            patch.object(bot, "_page_text", return_value="Duration"),
-            patch.object(bot, "btn", return_value={"text": "Back"}),
-            patch.object(bot, "edit", return_value={"ok": True}) as edit,
-        ):
-            result = bot._duration_prompt(12345, 77, 9988, "extend", "user_open:9988")
-
-        self.assertTrue(result["ok"])
-        prompt.assert_called_once_with(
-            12345, "users", "extend", mid=77,
-            target_uid=9988, back="user_open:9988",
-        )
-        edit.assert_called_once()
+    def test_legacy_user_grants_cannot_enable_features(self):
+        with patch.object(bot, "ADMIN_IDS", {12345}), patch.object(bot, "_user_row") as lookup:
+            self.assertTrue(bot.has_access(12345))
+            self.assertFalse(bot.has_access(9988))
+            lookup.assert_not_called()
+            self.assertNotIn("/access_settings", bot.OWNER_COMMANDS)
+            self.assertNotIn("/add_admin", bot.OWNER_COMMANDS)
 
     def test_async_cleanup_snapshot_does_not_delete_a_new_prompt(self):
         from concurrent.futures import Future
