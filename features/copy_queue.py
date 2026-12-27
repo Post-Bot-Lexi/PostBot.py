@@ -59,7 +59,7 @@ def source_panel(tg, uid, state):
     ]
     return _edit(
         tg, uid, mid,
-        "Copy messages\\nSend the first source message. Forward the FIRST and LAST posts for a range, or send messages directly and use /done to save.",
+        "Copy messages\nSend the first source message. Forward the FIRST and LAST posts for a range, or send messages directly and use /done to save.",
         rows,
     )
 
