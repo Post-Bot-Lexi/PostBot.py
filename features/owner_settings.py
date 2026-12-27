@@ -251,6 +251,8 @@ def show(ui, uid, key, mid=None, notice=""):
             lines.append("These defaults also seed first-time Auto setup. Review saved Auto routes separately.")
     else:
         return
+    if key == "fake":
+        lines.append("Forward a post with URL or copy buttons to configure the reusable button layout.")
     values = current(ui)
     if key in ("anime", "files"):
         if not connected():
