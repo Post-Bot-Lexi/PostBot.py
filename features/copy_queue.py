@@ -64,7 +64,8 @@ def controls(tg, uid, state, saved):
                  f"Copy messages · Task {task['sequence']}\nSaved {task['count']} {message_label} for "
                  f"{len(task['destinations'])} {dest_label}.\nLast destination selected · {destination_label(task['destinations'])}.\n"
                  "Send the next source to add another task, choose Another Destination to change it, or tap Start to deliver the queue.",
-                 choices(token) + [[{"text": button_label("Start"), "callback_data": "copyq:start:" + token}]])
+                 choices(token) + [[{"text": button_label("Start"), "callback_data": "copyq:start:" + token}],
+                                   [{"text": button_label("Back"), "callback_data": "copyq:back:" + token}]])
 
 
 def save(tg, uid, state, last=None, done_id=None):
