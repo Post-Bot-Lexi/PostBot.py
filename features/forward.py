@@ -714,11 +714,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 if mid:
                     _delete(tg, uid, mid)
                 state["step"] = "source"
-                _prompt(
-                    tg, uid, state,
-                    "Send the first source message. Forward the FIRST and LAST posts for a range, or send messages directly and use /done to save. Tap Start to deliver the queue.",
-                    {"remove_keyboard": True},
-                )
+                copy_queue.source_panel(tg, uid, state)
                 return True
             shared_request_id = int(shared_chat.get("request_id") or 0) if shared_chat else 0
             valid_request_ids = {
@@ -992,19 +988,25 @@ def handle_callback(cq, tg, is_admin, admin_ids):
     with _LOCK:
         state = _STATES.get(uid) or {}
         data = cq.get("data", "")
-        if (state.get("step") not in ("queue_confirm", "finished", "choose_destination") or not state.get("token")
+        if (state.get("step") not in ("queue_confirm", "finished", "choose_destination", "source") or not state.get("token")
                 or message.get("message_id") != state.get("progress_message_id")):
             return False
-        if data == "copyq:start:" + state["token"]:
+        if data == "copyq:source_back:" + state["token"]:
+            state["destinations"] = []
+            state["destination_ids"] = []
+            state["step"] = "destination"
+            _destination_prompt(tg, uid, state, "Select the destination channel or group for this copy task.")
+        elif data == "copyq:source_add:" + state["token"]:
+            state["step"] = "destination"
+            _destination_prompt(tg, uid, state, "Add another destination for this copy task.")
+        elif data == "copyq:start:" + state["token"]:
             copy_queue.start(tg, uid, state, _send_range)
         elif data == "copyq:back:" + state["token"]:
             mid = state["progress_message_id"]
             copy_queue.next_task(tg, uid, state, False)
             state["progress_message_id"] = mid
-            copy_queue._edit(
-                tg, uid, mid,
-                "Last destination is selected. Forward the FIRST and LAST source posts, or send messages and use /done.",
-            )
+            state["step"] = "source"
+            copy_queue.source_panel(tg, uid, state)
         elif data == "copyq:same:" + state["token"]:
             for destination in state["destinations"]:
                 ok, error = _bot_admin_check(tg, int(destination["id"]), require_post=True)
@@ -1012,8 +1014,8 @@ def handle_callback(cq, tg, is_admin, admin_ids):
                     tg("sendMessage", {"chat_id": uid, "text": "Cannot reuse destination: " + error})
                     return True
             copy_queue.next_task(tg, uid, state, False)
-            _prompt(tg, uid, state, "Using " + copy_queue.destination_label(state["destinations"])
-                    + "\nForward the FIRST and LAST source posts, or send messages and use /done.")
+            state["step"] = "source"
+            copy_queue.source_panel(tg, uid, state)
         elif data in ("copyq:new:" + state["token"], "copyq:add:" + state["token"]):
             copy_queue.next_task(tg, uid, state, True)
             _destination_prompt(tg, uid, state, "Select destinations for the next task, then tap Confirm.")
