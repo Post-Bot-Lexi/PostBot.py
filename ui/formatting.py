@@ -89,7 +89,7 @@ def panel(value, title=None, *, rows=None):
     heading = "".join(part if i % 2 else _escaped(part)
                       for i, part in enumerate(TAG.split(heading)))
     rest = re.sub(r"(?m)^\s*━{4,}\s*$", "", rest).strip()
-    return f"<u><b>{heading}</b></u>" + ("\n\n" + _italic(rest) if rest else "")
+    return f"<b><u>{heading}</u></b>" + ("\n\n" + _italic(rest) if rest else "")
 
 
 def prompt(value, *, success=None, html_mode=True):
