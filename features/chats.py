@@ -180,9 +180,14 @@ def receive(ui, uid, state, msg):
 def identity(text):
     """Require a real title and an explicit season before reusing a poster."""
     from . import auto
-    season = auto._season_number(text)
-    for line in text.splitlines():
-        line = re.sub(r"(?i)^\s*(?:anime|title|name)\s*[:=-]\s*", "", line)
+    plain = auto._plain_font(re.sub(r"<[^>]+>", " ", text)).translate(CAPS)
+    numbers = {int(n) for n in re.findall(
+        r"(?i)\b(?:season\s*(?:(?:number|no\.?)\s*)?[:#=–—\-]?\s*|s)(\d{1,3})(?=\b|e\d)", plain)}
+    season = next(iter(numbers)) if len(numbers) == 1 else None
+    if not numbers:
+        season = auto._season_number(plain)
+    for line in plain.splitlines():
+        line = re.sub(r"(?i)^\W*(?:anime(?:\s+name)?|title|name)\s*[:=–—-]\s*", "", line)
         if clean(line) and not re.search(r"(?i)\b(?:season|episodes?|ep|audio|quality)\b", line):
             return line, season
     return "", season

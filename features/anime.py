@@ -703,11 +703,13 @@ def _anime_queue_save_task(tg, uid, state):
     task["animeT_status_message_id"] = report_mid
     task["range_panel_id"] = report_mid
     from features import chats
-    title, season = _anime_process_identity(task)
+    raw = next((post.get("text") or post.get("caption") for post in task.get("posts") or []
+                if (post.get("text") or post.get("caption") or "").strip()), "")
+    title, season = chats.identity(raw)
     match = chats.lookup(title)
     starters = task.get("animeT_starter_messages") or []
     if not starters and match and season:
-        cached = chats.saved_details(tg, uid, title + "\n" + season)
+        cached = chats.saved_details(tg, uid, raw)
         if cached:
             ref = cached["forward_origin"]
             task["animeT_starter_messages"] = [{"chat_id": ref["chat"]["id"], "message_id": ref["message_id"], "original_deleted": True}]

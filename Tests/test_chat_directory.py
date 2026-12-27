@@ -73,3 +73,12 @@ def test_allpromo_displayed_added_chats_selects_only_saved_rows():
         panel.assert_called_once()
         assert state["destinations"] == [-123]
         assert state["step"] == "chats"
+
+
+def test_styled_title_and_ambiguous_seasons():
+    post = "• Tɪᴛʟᴇ: Night, Sky Hindi\n➥ Sᴇᴀꜱᴏɴ: 02\nEpisode: {count}"
+    title, season = chats.identity(post)
+    assert chats.key(title) == "night sky" and season == 2
+    with patch.object(chats, "lookup") as lookup:
+        assert chats.saved_details(None, 42, post + "\nSeason: 3") is None
+        lookup.assert_not_called()
