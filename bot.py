@@ -573,7 +573,7 @@ def tg(method, payload=None):
                             row[idx] = ui_format.button_label(item, _fontpost_small_caps_label)
                     elif isinstance(item, dict):
                         preserve = item.pop("_preserve_button_content", False)
-                        preserve = item.pop("_user_button_text", False) or preserve
+                        preserve = item.pop("_user_button_text", False) or preserve or "url" in item or "copy_text" in item
                         if (ui or kind == "keyboard") and not preserve and item.get("text"):
                             request = item.get("request_chat")
                             if isinstance(request, dict) and "chat_is_channel" in request:
@@ -826,7 +826,7 @@ def kb(rows):
         for item in (row or []):
             button = dict(item or {})
             preserve_content = bool(button.pop("_preserve_button_content", False))
-            preserve_content = bool(button.pop("_user_button_text", False)) or preserve_content
+            preserve_content = bool(button.pop("_user_button_text", False)) or preserve_content or "url" in button or "copy_text" in button
             button.pop("_suppress_premium_icon", None)
             if button.get("text") is not None:
                 if preserve_content:

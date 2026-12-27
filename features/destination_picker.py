@@ -64,7 +64,7 @@ def dismiss(tg, uid, state=None):
     payload = {"chat_id": int(uid), "text": INVISIBLE, "reply_markup": {"remove_keyboard": True}}
     result = tg("sendMessage", payload)
     error = str(result.get("description", "")).lower()
-    if not result.get("ok") and ("text is empty" in error or "text must be non-empty" in error):
+    if not result.get("ok") and ("text is empty" in error or "text must be non-empty" in error or "message_text_empty" in error):
         result = tg("sendMessage", dict(payload, text="..."))
     if not result.get("ok"):
         return False

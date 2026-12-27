@@ -23,6 +23,8 @@ def button_label(label, small_caps):
 
 
 def is_back(button):
+    if isinstance(button, dict) and any(button.get(key) for key in ("_preserve_button_content", "_user_button_text", "url", "copy_text")):
+        return False
     return isinstance(button, dict) and bool(re.match(
         r"^(?:go )?back\b", re.sub(r"^[^a-z0-9]+", "", str(button.get("text", "")).translate(SMALL).lower())))
 
