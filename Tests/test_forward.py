@@ -192,7 +192,7 @@ class ForwardDestinationPanelTests(unittest.TestCase):
             self.assertTrue(handled)
             edit = next(payload for method, payload in calls if method == "editMessageText")
             self.assertEqual(edit["message_id"], 77)
-            self.assertIn("Send the first source message", edit["text"])
+            self.assertIn("sᴇɴᴅ ᴛʜᴇ ғɪʀsᴛ sᴏᴜʀᴄᴇ ᴍᴇssᴀɢᴇ.", edit["text"])\n            rows = edit["reply_markup"]["inline_keyboard"]\n            self.assertEqual(len(rows), 2)\n            self.assertTrue(rows[0][0]["text"].endswith("ᴅᴇꜱᴛɪɴᴀᴛɪᴏɴ"))\n            self.assertEqual(rows[1][0]["text"], "❮❮ ʙᴀᴄᴋ")
             self.assertNotIn(("deleteMessage", {"chat_id": uid, "message_id": 77}), calls)
             self.assertIn(("deleteMessage", {"chat_id": uid, "message_id": 78}), calls)
             self.assertEqual(state["progress_message_id"], 77)
