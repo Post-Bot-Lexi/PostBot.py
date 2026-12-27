@@ -997,6 +997,14 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             return False
         if data == "copyq:start:" + state["token"]:
             copy_queue.start(tg, uid, state, _send_range)
+        elif data == "copyq:back:" + state["token"]:
+            mid = state["progress_message_id"]
+            copy_queue.next_task(tg, uid, state, False)
+            state["progress_message_id"] = mid
+            copy_queue._edit(
+                tg, uid, mid,
+                "Last destination is selected. Forward the FIRST and LAST source posts, or send messages and use /done.",
+            )
         elif data == "copyq:same:" + state["token"]:
             for destination in state["destinations"]:
                 ok, error = _bot_admin_check(tg, int(destination["id"]), require_post=True)
