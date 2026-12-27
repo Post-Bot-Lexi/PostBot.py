@@ -235,7 +235,7 @@ def test_scan_timer_edits_restored_report(monkeypatch):
         scan._retry_failed(*timer.call_args.kwargs["args"])
     method, payload = tg.call_args.args
     assert method == "editMessageText" and payload["message_id"] == 42
-    assert payload["text"].startswith("<u><b>") and "scan:mapping" in str(payload)
+    assert payload["text"].startswith("<b><u>") and "scan:mapping" in str(payload)
     assert all(call.args[0] != "sendMessage" for call in tg.call_args_list)
     assert db["scan_tasks"].find_one({"uid": UID})["records"][0]["edited"]
 
