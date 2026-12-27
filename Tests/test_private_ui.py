@@ -438,13 +438,21 @@ class TaskMessages(ChatHarness):
             self.tap(last,"copyq:start:"+token)
         self.assertEqual([t[0] for t in sent],[-10019,self.uid])
         self.assertEqual(self.copy.tasks(self.uid),[])
-        self.assertEqual([p["message_id"] for m,p in self.calls if "✨ Complete" in p.get("text","")], [401,last])
+        self.assertEqual([t["destinations"] for t in tasks], [[{"id": -10019, "title": "QA"}], [{"id": -10019, "title": "QA"}]])
+        completed = [(m, p) for m, p in self.calls if p.get("text") == "<i>✨ Copy completed successfully.</i>"]
+        self.assertEqual([p["message_id"] for _, p in completed], [401, last])
+        self.assertTrue(all(not (p.get("reply_markup") or {}).get("inline_keyboard") for _, p in completed))
+        controls = [p for m, p in self.calls if m == "editMessageText" and p.get("message_id") == 401 and "Last destination selected" in p.get("text", "")]
+        self.assertTrue(controls)
+        labels = [b["text"] for row in controls[-1]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("Aɴᴏᴛʜᴇʀ Dᴇsᴛɪɴᴀᴛɪᴏɴ", labels)
+        self.assertNotIn("Use Last Destination", labels)
         self.check_controls()
         self.calls.clear()
-        self.tap(last, "copyq:same:" + token)
-        self.assertEqual(state["step"], "source")
-        self.assertEqual(state["destination_ids"], [-10019])
-        self.assertFalse(any("keyboard" in (p.get("reply_markup") or {}) for _, p in self.calls))
+        self.tap(last, "copyq:new:" + token)
+        self.assertEqual(state["step"], "destination")
+        self.assertEqual(state["destination_ids"], [])
+        self.assertTrue(any("keyboard" in (body.get("reply_markup") or {}) for _, body in self.calls))
 
     def test_reopen_copy_forgets_destination(self):
         self._destination()
