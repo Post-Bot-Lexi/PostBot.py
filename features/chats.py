@@ -102,6 +102,8 @@ def callback(ui, uid, mid, action, args):
 def receive(ui, uid, state, msg):
     mid, index, cid = state["mid"], state["index"], state.get("cid")
     text = (msg.get("text") or "").strip()
+    if msg.get("message_id"):
+        ui.tg("deleteMessage", {"chat_id": uid, "message_id": msg["message_id"]})
     if text == picker.BACK:
         ui._dismiss_native_reply_keyboard(uid)
         return page(ui, uid, mid, index, cid)
@@ -126,7 +128,10 @@ def receive(ui, uid, state, msg):
         lines = [s for s in text.splitlines() if s.strip()] or [""]
         if msg.get("forward_origin") or msg.get("forward_from_chat") or msg.get("chat_shared") or (
                 len(lines) == 1 and isinstance(picker.chat_reference(text), str) and not LINK.search(text)):
-            shared = picker.selection(ui.tg, uid, state, msg)
+            try:
+                shared = picker.selection(ui.tg, uid, state, msg)
+            except ValueError:
+                return ui.send(uid, "<i>Check the chat ID and administrator permissions.</i>")
             if not picker.selected_kind(state, shared.get("request_id")):
                 return ui.send(uid, "<i>Use the current chat picker.</i>")
             lines = [str(shared["chat_id"])]

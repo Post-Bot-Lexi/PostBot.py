@@ -1009,6 +1009,11 @@ class _ChangeReceipt:
         return result
 
 
+def _has_season_details(caption):
+    from features import auto
+    return bool(caption and auto._season_number(caption))
+
+
 def _detected_plan(messages, template):
     from features import auto
     keys = ("480", "720", "1080", "2160")
@@ -1029,6 +1034,23 @@ def _detected_plan(messages, template):
     if not episodes or len(seasons) > 1 or len(seen) != (max(episodes) - min(episodes) + 1) * len({q for _, q in seen}):
         raise ValueError("Check the range for missing episodes, missing qualities or mixed seasons.")
     offset = min(episodes) - 1 if _count_pattern().search(template or "") else 0
+    if not _count_pattern().search(template or "") and auto._CAPTION_PARSE:
+        details, error = auto._CAPTION_PARSE(template or "")
+        if not error and details:
+            if seasons and int(details.get("season") or 0) not in seasons:
+                raise ValueError("The source season does not match the season details.")
+            if int(details.get("episodes") or 0) and max(episodes) > int(details["episodes"]):
+                raise ValueError("The source episodes exceed the season details.")
+            cfg = auto.policy.load(auto._SETTINGS, snapshot=True)["settings"] if auto._SETTINGS is not None else auto.policy.defaults()
+            selected = {q for _, q in seen}
+            rows = {q["key"]: q for q in cfg["qualities"]}
+            cfg["qualities"] = [rows.get(k) or auto.policy.quality_row(k, label, aliases)
+                                for k, label, aliases in (*auto.policy.QUALITY_DEFAULTS, ("2160", "UHD", ["uhd"])) if k in selected]
+            job = {"first_episode": min(episodes), "last_episode": max(episodes), "parsed_details": details, "auto_settings": cfg}
+            built = {keys.index(row["key"]): auto._caption_artifacts(job, row) for row in cfg["qualities"]}
+            for message, _, stage in slots.values():
+                message["_change_format"] = built[stage]
+            offset = min(episodes) - 1
     return {mid: (message, episode-offset, quality) for mid, (message, episode, quality) in slots.items()}
 
 
@@ -1051,6 +1073,9 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
             if source_mid not in detected:
                 continue
             source_message, detected_ordinal, quality_stage_override = detected[source_mid]
+            if "_change_format" in source_message:
+                artifact = source_message["_change_format"]
+                caption, entities = artifact["change_caption"], artifact["change_entities"]
         elif source_message_override is None:
             source_message, probe_error = _inspect_change_source_message(
                 tg, source_chat, source_mid, metadata_chat_id
@@ -1841,7 +1866,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 state["cover_id"] = embedded_cover
                 state["cover_is_photo"] = bool(msg.get("photo"))
             state["detect_qualities"] = bool(_quality_pattern().search(caption or "") or _count_pattern().search(caption or "")
-                                               or re.search(r"(?i)season\s*[:#-]?\s*\d", caption or ""))
+                                               or _has_season_details(caption))
             state["quality_shift"] = 0
             state["quality_count"] = 0
             if embedded_cover:

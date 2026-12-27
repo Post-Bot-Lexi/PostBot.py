@@ -2110,6 +2110,13 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         from features import chats
         hint = _message_text(msg) or job.get("source_title_hint", "")
+        if not _season_number(hint):
+            hint = job.get("source_title_hint", "")
+        if not _season_number(hint) and chats.store is not None and chats.store.find_one(
+                {"key": {"$exists": True}}, {"_id": 1}):
+            original, error = change._inspect_change_source_message(tg, source_chat, job["first_id"], uid)
+            if not error:
+                hint = _message_text(original)
         cached = chats.saved_details(tg, uid, hint)
         if cached and change._cover_id(cached):
             cached.update(chat=msg["chat"], **{"from": msg["from"]}, message_id=mid)
