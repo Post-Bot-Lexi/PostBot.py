@@ -19,7 +19,7 @@ class BotProfileTests(unittest.TestCase):
         profile = {"id": 12, "is_bot": True, "first_name": "Lexi & <Mix> ✨",
                    "last_name": "Bot", "username": "LexiMixBot"}
         response = {"ok": True, "result": profile}
-        heading = ('<u><b>Mᴀɴᴀɢᴇ ʙᴏᴛ</b></u>\n\n<i>Name: <a href="https://t.me/LexiMixBot">'
+        heading = ('<b><u>Mᴀɴᴀɢᴇ ʙᴏᴛ</u></b>\n\n<i>Name: <a href="https://t.me/LexiMixBot">'
                    'Lexi &amp; &lt;Mix&gt; ✨ Bot</a></i>')
         calls = []
 
