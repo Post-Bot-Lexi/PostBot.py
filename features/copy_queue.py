@@ -50,6 +50,20 @@ def destination_label(destinations):
     return ", ".join(f"{str(d.get('title') or 'Chat')[:55]} ({d['id']})" for d in destinations)
 
 
+def source_panel(tg, uid, state):
+    token = state.setdefault("token", secrets.token_hex(12))
+    mid = int(state.get("progress_message_id") or 0)
+    rows = [
+        [{"text": button_label("Another Destination"), "callback_data": "copyq:source_add:" + token}],
+        [{"text": button_label("Back"), "callback_data": "copyq:source_back:" + token}],
+    ]
+    return _edit(
+        tg, uid, mid,
+        "Copy messages\\nSend the first source message. Forward the FIRST and LAST posts for a range, or send messages directly and use /done to save.",
+        rows,
+    )
+
+
 def controls(tg, uid, state, saved):
     task = saved[-1]
     mid = state["progress_message_id"]
