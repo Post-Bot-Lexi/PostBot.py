@@ -715,29 +715,13 @@ class TaskMessages(ChatHarness):
         self.check_controls()
 
 
-    def test_change_both_quality_branches_have_fixed_parents_on_each_task(self):
+    def test_change_detects_quality_without_a_mode_picker(self):
         self.message(1, text="/change")
         self.message(2, text="Episode {0count} {qualityD}")
-        def expect(step, parent):
-            self.assertEqual(self.change._STATES[self.uid]["step"], step)
-            edit = next(p for m,p in reversed(self.calls) if m == "editMessageText")
-            self.assertEqual(edit["message_id"], 401)
-            self.assertEqual(self.back(edit), [parent] if parent else [])
-        for mode, prefix in (("batch", "batch"), ("multiple", "quality")):
-            expect("quality_mode", "change:back:quality_mode")
-            self.tap(401, "change:quality-mode:" + mode)
-            expect(prefix + "_start", "change:back:" + prefix + "_start")
-            self.tap(401, "change:" + prefix + "-start:720p")
-            expect(prefix + "_final", "change:back:" + prefix + "_final")
-            self.tap(401, "change:back:" + prefix + "_start")
-            self.tap(499, "change:back:" + prefix + "_final")
-            expect(prefix + "_final", "change:back:" + prefix + "_final")
-            self.tap(401, "change:back:" + prefix + "_final")
-            expect(prefix + "_start", "change:back:" + prefix + "_start")
-            self.tap(401, "change:back:" + prefix + "_start")
-        self.tap(401, "change:back:quality_mode")
-        expect("caption", None)
-        self.assertEqual(self.last, 401)
+        state = self.change._STATES[self.uid]
+        self.assertTrue(state["detect_qualities"])
+        self.assertEqual(state["step"], "cover")
+        self.assertNotIn("change:quality-mode:", str(self.calls))
 
     def test_anime_back_restores_posts_and_original_starters_panel(self):
         self.message(1, text="/anime")

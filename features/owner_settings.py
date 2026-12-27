@@ -1,4 +1,5 @@
 """One shared configuration per bot installation, accessible only to its owners."""
+from features import chats
 import asyncio
 import copy
 import hashlib
@@ -97,6 +98,9 @@ def apply(ui, record):
 def configure(ui, db):
     global _STORE
     _STORE = db["settings"]
+    chats.store = db.get("chats") if isinstance(db, dict) else db["chats"]
+    if chats.store is not None:
+        chats.store.create_index("key")
     # Copy once, never replace newer settings or delete the source collections.
     for name, key in (("feature_settings", "installation"), ("auto_settings", "auto"),
                       ("ongoing_settings", "ongoing:shared")):
@@ -140,7 +144,7 @@ def rows(ui, settings=False):
             callback = key if key in ("font", "post") else "admin_feature:" + key
         actions.append(ui.btn(label, callback))
     if settings:
-        actions += [ui.btn("MTProto", "cfg:open:mtproto"), ui.btn("File Bots", "cfg:open:files")]
+        actions += [ui.btn("MTProto", "cfg:open:mtproto"), ui.btn("File Bots", "cfg:open:files"), ui.btn("Chats", "cfg:open:chats")]
     result = [actions[i:i+2] for i in range(0, len(actions), 2)]
     if settings:
         result.append([ui.btn("Back", "root")])
@@ -373,6 +377,8 @@ def callback(ui, uid, mid, data):
     # Opening a settings page clears the session before this callback.
     if uid in getattr(ui, "PICKER_ANCHORS", {}) or ui._session(uid).get("picker"):
         ui._dismiss_native_reply_keyboard(uid)
+    if key == "chats":
+        return chats.callback(ui, uid, mid, action, fields)
     if key not in SETTINGS_PAGES or action == "toggle":
         # Retired controls on old Telegram panels cannot change Start visibility.
         ui._clear_session(uid)
@@ -459,6 +465,8 @@ def receive(ui, uid, state, msg):
         ui._clear_session(uid)
         return
     field = state["field"]
+    if field == "directory":
+        return chats.receive(ui, uid, state, msg)
     if state.get("picker") and msg.get("text") == destination_picker.BACK and not ui._forwarded(msg):
         ui._dismiss_native_reply_keyboard(uid)
         ui.tg("deleteMessage", {"chat_id": uid, "message_id": msg["message_id"]})

@@ -335,7 +335,7 @@ def _targets(tg, uid, state):
     if state["panel_message_id"] and state["panel_message_id"] not in state.setdefault("bot_messages", []):
         state["bot_messages"].append(state["panel_message_id"])
     if not state.get("destination_keyboard_message_id"):
-        opened = destination_picker.open_keyboard(tg, uid, destination_picker.keyboard(state))
+        opened = destination_picker.open_keyboard(tg, uid, destination_picker.keyboard(state, controls=("ᴀᴅᴅᴇᴅ ᴄʜᴀᴛs",)))
         if opened.get("ok"):
             state["destination_keyboard_message_id"] = (opened.get("result") or {}).get("message_id")
 
@@ -454,6 +454,14 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if state.get("step") == "chats":
             try:
                 destinations = state.setdefault("destinations", [])
+                if text == "ᴀᴅᴅᴇᴅ ᴄʜᴀᴛs" and not msg.get("forward_origin"):
+                    from features import chats
+                    rows = chats.records()
+                    if not rows:
+                        raise ValueError("Add chats in Settings first.")
+                    state.update(destinations=[r["_id"] for r in rows], target_names=[r["name"] for r in rows])
+                    _targets(tg, uid, state)
+                    return True
                 if text.lower() not in ("confirm", "ᴄᴏɴғɪʀᴍ") or msg.get("forward_origin"):
                     messages = [msg]
                     if "," in text and not (msg.get("forward_origin") or msg.get("forward_from_chat")):

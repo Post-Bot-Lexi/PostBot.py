@@ -283,7 +283,7 @@ class SettingsMenuTests(unittest.TestCase):
         self.assertCountEqual(callbacks, [
             "cfg:open:post", "as:open", "cfg:open:anime", "cfg:open:change",
             "cfg:open:ongoing", "cfg:open:caption", "cfg:open:fake",
-            "cfg:open:mtproto", "cfg:open:files", "root",
+            "cfg:open:mtproto", "cfg:open:files", "cfg:open:chats", "root",
         ])
         self.assertNotIn("cfg:open:extract", callbacks)
         self.assertIn("cfg:open:fake", callbacks)

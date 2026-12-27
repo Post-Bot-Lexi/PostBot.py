@@ -644,7 +644,7 @@ def _anime_process_details_text(state, process_number, status="Saved · Waiting"
         "Qualities: " + (", ".join(qualities) if qualities else "Not detected"),
         "Count variable: " + (count_token or "None"),
         f"Starting episode: {start}" if count_token else "Episode numbering: detected link IDs",
-        f"Destinations: {len(destinations)}",
+        "Destinations: " + ", ".join(str(d.get("title") or d["id"]) for d in destinations),
     ])
     return "\n".join(lines)
 
@@ -702,6 +702,21 @@ def _anime_queue_save_task(tg, uid, state):
     task["animeT_details_message_id"] = report_mid
     task["animeT_status_message_id"] = report_mid
     task["range_panel_id"] = report_mid
+    from features import chats
+    title, season = _anime_process_identity(task)
+    match = chats.lookup(title)
+    starters = task.get("animeT_starter_messages") or []
+    if not starters and match and season:
+        cached = chats.saved_details(tg, uid, title + "\n" + season)
+        if cached:
+            ref = cached["forward_origin"]
+            task["animeT_starter_messages"] = [{"chat_id": ref["chat"]["id"], "message_id": ref["message_id"], "original_deleted": True}]
+    if match:
+        cid = match["_id"]
+        task["destinations"] = [{"id": cid, "title": match["name"]}] + [
+            d for d in task.get("destinations", []) if int(d["id"]) != cid]
+        task["destination_ids"] = [d["id"] for d in task["destinations"]]
+        task["destination_id"] = cid
     details = _anime_process_details_text(task, count + 1)
     if not report_mid:
         tg("sendMessage", {"chat_id": uid, "text": "The process panel ID is missing, so this process was not queued. Please restart /anime."})
@@ -751,6 +766,15 @@ def _pin_confirmed(tg, uid, state, destination_id, message_id):
 def _animeT_deliver_saved_starters(tg, uid, task):
     starters = list(task.get("animeT_starter_messages") or [])
     destinations = list(task.get("destinations") or [])
+    from features import chats, change
+    for i, starter in enumerate(starters):
+        if starter.get("archive") and change._FIXED_DESTINATIONS:
+            dest = change._FIXED_DESTINATIONS[0]
+            saved = _queued_send(tg, uid, task, f"archive:{i}", lambda: _send_animeT_starter(tg, dest, starter["content"]))
+            if saved.get("ok") and (saved.get("result") or {}).get("message_id"):
+                chats.save_season(*starter.pop("archive"), dest, saved["result"]["message_id"])
+                if not _persist_state(uid, task):
+                    raise RuntimeError("Check the season archive before continuing.")
     ledger = task.setdefault("animeT_starter_delivery", {})
     errors = []
     for destination in destinations:
@@ -2226,14 +2250,20 @@ def _anime_auto_range_worker(tg, uid, state, source_chat, first_id, last_id):
             raise RuntimeError("MongoDB could not clear stale generated-link records.")
         _persist_state(uid, state)
 
+        shown = False
+
         def status(message):
+            nonlocal shown
+            if shown:
+                return
+            shown = True
             with _LOCK:
                 if _get_state(uid) is not state or state.get("step") != "auto_generating":
                     return
             status_id = int(state.get("animeT_status_message_id") or state.get("animeT_details_message_id") or 0)
             if status_id:
                 title, season = _anime_process_identity(state)
-                status_text = _anime_process_details_text(state, int(state.get("animeT_process_number") or 1), "Generating Links...") + "\n\n" + str(message)[:2000]
+                status_text = _anime_process_details_text(state, int(state.get("animeT_process_number") or 1), "Generating Links...")
                 tg("editMessageText", {"chat_id": int(uid), "message_id": status_id, "text": status_text,
                                      "reply_markup": {"inline_keyboard": []}})
             else:
@@ -2746,15 +2776,8 @@ def _anime_range_delivery_worker(tg, uid, state, complete_episodes, resume=False
         state["range_processing"]=True
         _persist_state(uid,state)
         panel_id=int(state.get("range_panel_id") or 0)
-        if panel_id:
-            progress = "Anime Range delivery in progress."
-            if state.get("animeT_process"):
-                progress = _anime_process_details_text(
-                    state, int(state.get("animeT_process_number") or 1), "Processing..."
-                )
-            progress += "\n\nRound {}/{} · Episode {}\nCompleted rounds: {}\nRemaining rounds: {}".format(
-                position+1, len(episodes), episode, position, len(episodes)-position
-            )
+        if panel_id and position == cursor:
+            progress = _anime_process_details_text(state, int(state.get("animeT_process_number") or 1), "Delivering messages...")
             _anime_process_panel_edit(tg, uid, state, progress)
         _send_round(tg,uid,state)
         if state.get("step")!="range_processing" or not state.get("range_processing"):
@@ -4656,6 +4679,17 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _animeT_starters_prompt(tg, uid, state, "This message type cannot be saved for resend. Original kept in DM; send text or supported media.")
                 return True
             starter = {'chat_id': int(uid), 'message_id': int(mid), 'content': starter_content, 'original_deleted': False}
+            from features import chats
+            title, number = chats.identity(msg.get("caption") or msg.get("text") or "")
+            row = chats.lookup(title) if number else None
+            if row:
+                origin = msg.get("forward_origin") or {}
+                source = (origin.get("chat") or msg.get("forward_from_chat") or {}).get("id")
+                source_mid = origin.get("message_id") or msg.get("forward_from_message_id")
+                if source and source_mid:
+                    chats.save_season(row["_id"], number, source, source_mid)
+                else:
+                    starter["archive"] = [row["_id"], number]
             starters.append(starter)
             if not _persist_state(uid, state):
                 starters.pop()

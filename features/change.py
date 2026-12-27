@@ -1009,7 +1009,30 @@ class _ChangeReceipt:
         return result
 
 
-def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption, entities, count_start, token="", cover_id=None, metadata_chat_id=None, start_ordinal=1, source_message_override=None, quality_shift=0, quality_start=0, quality_final=3, progress_callback=None, quality_stage_override=None, round_count=False, resume_after_id=0, completed_before=0, pin_state=None):
+def _detected_plan(messages, template):
+    from features import auto
+    keys = ("480", "720", "1080", "2160")
+    seen, episodes, seasons, slots = set(), set(), set(), {}
+    for message in messages:
+        text = auto._source_text(message)
+        episode, quality = auto._episode_number(text), auto._quality(text)
+        if quality == "4k":
+            quality = "2160"
+        season = auto._season_number(text)
+        if season:
+            seasons.add(season)
+        if not episode or quality not in keys or (episode, quality) in seen:
+            raise ValueError("Check the episode numbers and quality labels for missing or duplicate entries.")
+        seen.add((episode, quality))
+        episodes.add(episode)
+        slots[message["_change_source_message_id"]] = (message, episode, keys.index(quality))
+    if not episodes or len(seasons) > 1 or len(seen) != (max(episodes) - min(episodes) + 1) * len({q for _, q in seen}):
+        raise ValueError("Check the range for missing episodes, missing qualities or mixed seasons.")
+    offset = min(episodes) - 1 if _count_pattern().search(template or "") else 0
+    return {mid: (message, episode-offset, quality) for mid, (message, episode, quality) in slots.items()}
+
+
+def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption, entities, count_start, token="", cover_id=None, metadata_chat_id=None, start_ordinal=1, source_message_override=None, quality_shift=0, quality_start=0, quality_final=3, progress_callback=None, quality_stage_override=None, round_count=False, resume_after_id=0, completed_before=0, pin_state=None, detected=None):
     """Copy in ascending message-ID order; stop at the first unavailable or failed item."""
     copied = max(0, int(completed_before or 0))
     skipped = missing = ignored = 0
@@ -1024,7 +1047,11 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
     for source_mid in range(resume_after_id + 1, last_id + 1):
         _check_process_cancelled()
         source_message = dict(source_message_override or {}) if source_message_override is not None else {}
-        if source_message_override is None:
+        if detected is not None:
+            if source_mid not in detected:
+                continue
+            source_message, detected_ordinal, quality_stage_override = detected[source_mid]
+        elif source_message_override is None:
             source_message, probe_error = _inspect_change_source_message(
                 tg, source_chat, source_mid, metadata_chat_id
             )
@@ -1092,6 +1119,8 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
         # In quality mode they restart at the beginning of each quality batch.
         ordinal_offset = (copied % int(quality_shift)) if quality_shift else copied
         ordinal = max(1, int(start_ordinal)) if round_count else max(1, int(start_ordinal) + ordinal_offset)
+        if detected is not None:
+            ordinal = detected_ordinal
         new_value = None
         new_entities = []
         if caption is not None:
@@ -1811,11 +1840,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
             if embedded_cover:
                 state["cover_id"] = embedded_cover
                 state["cover_is_photo"] = bool(msg.get("photo"))
-            if state.get("caption") is not None and _quality_pattern().search(state["caption"]):
-                state["step"] = "quality_mode"
-                _cleanup(tg, uid, state, mid)
-                _quality_mode_prompt(tg, uid, state)
-                return True
+            state["detect_qualities"] = bool(_quality_pattern().search(caption or "") or _count_pattern().search(caption or "")
+                                               or re.search(r"(?i)season\s*[:#-]?\s*\d", caption or ""))
             state["quality_shift"] = 0
             state["quality_count"] = 0
             if embedded_cover:
@@ -2396,6 +2422,17 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     _progress_prompt(tg, uid, state, "Could not prepare the selected cover. Check the image before retrying.")
                     return True
             _cleanup(tg, uid, state, mid)
+            detected = None
+            if state.get("detect_qualities"):
+                sources, missing, _, errors = _collect_change_range_sources(tg, source_chat, first_id, source_mid, uid, bool(state.get("cover_id")))
+                try:
+                    if missing or errors:
+                        raise ValueError("Check the source range for unavailable messages.")
+                    detected = _detected_plan(sources, state.get("caption"))
+                except ValueError as exc:
+                    state["change_task_failed"] = True
+                    _progress_prompt(tg, uid, state, str(exc))
+                    return True
             if state.get("multiple_quality"):
                 try:
                     eligible_sources, missing_sources, ignored_sources, scan_errors = _collect_change_range_sources(
@@ -2533,7 +2570,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                         resume_after_id=int(cursor.get("message_id") or first_id - 1),
                         completed_before=int(cursor.get("copied") or 0),
                         pin_state=state,
-                        progress_callback=_make_range_progress(int(destination)),
+                        detected=detected, progress_callback=_make_range_progress(int(destination)),
                     )
                 with ThreadPoolExecutor(max_workers=min(8, len(destinations))) as executor:
                     futures = {executor.submit(_run_destination_range, dest): int(dest) for dest in destinations}

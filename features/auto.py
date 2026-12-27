@@ -159,7 +159,8 @@ def _queue_controls(tg, job):
     label = str(job.get("anime_name") or "Season")[:100]
     count = _queue_count(job["uid"])
     return _panel(tg, job, f"AUTO · TASK {job.get('queue_index', count)}\n"
-                  f"✨ {label} saved. {count} queued.\n"
+                  f"{label} saved. {count} queued.\n"
+                  + ("Destinations: " + job["route_names"] + "\n" if job.get("route_names") else "") +
                   "Forward the next FIRST video or tap Start. All tasks finish /change before link generation and delivery.",
                   [[{"text": "Start", "callback_data": "auto:start"}]])
 
@@ -371,6 +372,8 @@ def _quality(value, cfg=None):
     if len(fields) > 1:
         return None
     candidates = _normalise(fields[0] if fields else raw)
+    if fields and candidates.strip() in ("480", "720", "1080", "2160"):
+        candidates = candidates.strip() + "p"
     candidates = re.sub(r"\bfull\s*hd\b", "fhd", candidates)
     candidates = re.sub(r"\bultra\s*hd\b", "uhd", candidates)
     patterns = [
@@ -698,6 +701,17 @@ def _admin_ok(msg, is_admin, admin_ids):
 
 def _panel(tg, job, text, rows=None):
     uid = int(job["uid"])
+    if job.get("detect_qualities") and not rows:
+        for prefix, label in (("AUTO · SCANNING\n", "Checking source messages..."),
+                              ("AUTO · CHANGE\n", "Preparing videos..."),
+                              ("AUTO · FILE BOTS\n", "Generating links..."),
+                              ("AUTO · FINAL ANIME DELIVERY\n", "Delivering messages...")):
+            if text.startswith(prefix):
+                if job.get("_display_stage") == label:
+                    return {"ok": True}
+                job["_display_stage"] = label
+                text = "AUTO · PROCESSING\n" + label
+                break
     if not rows and not text.startswith("AUTO · "):
         return tg("sendMessage", {"chat_id": uid, "text": str(text)[:3900]})
     rows = [[button for button in row if button.get("callback_data") != "auto:cancel"]
@@ -884,6 +898,12 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
     source_count = int(job.get("scan_sources", 0))
     # Older checkpoints contain only explicitly identified sources.
     mode = job.get("scan_mode") or ("labels" if source_count else "")
+    if job.get("detect_qualities"):
+        job.setdefault("sequence_rows", cfg["qualities"])
+        original = {q["key"]: q for q in cfg["qualities"]}
+        cfg["qualities"] = [original.get(k) or policy.quality_row(k, label, aliases)
+                            for k, label, aliases in (*policy.QUALITY_DEFAULTS, ("2160", "UHD", ["uhd", "ultra hd"]))]
+        job["auto_settings"] = cfg
     keys = _keys(job)
     gap = job.get("scan_gap")
     batch_size = cfg["scan_batch"]
@@ -925,6 +945,9 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
                               "Sequence mode requires the entire range to be unlabelled.")
                 continue
             if mode == "sequence":
+                if job.get("sequence_rows"):
+                    cfg["qualities"] = job["sequence_rows"]
+                    keys = _keys(job)
                 # Provisional until every batch has passed the same mode and count checks.
                 episode_index, slot = divmod(source_count, len(keys))
                 analysed.update(episode=episode_index + 1, quality=keys[slot], quality_order=slot)
@@ -999,6 +1022,10 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
     job["first_episode_display"] = str(first_episode).zfill(2)
     job["last_episode_display"] = str(last_episode).zfill(2)
     job["scan_ignored"] = ignored
+    if job.get("detect_qualities") and mode == "labels":
+        seen = {row["quality"] for row in _iter_items(job["job_id"], {"kind": "source"}, projection={"quality": 1})}
+        if seen:
+            cfg["qualities"] = [q for q in cfg["qualities"] if q["key"] in seen]
     missing, duplicates = _missing_qualities(job)
     if duplicates:
         job["step"] = "scan_failed"
@@ -1467,11 +1494,14 @@ def _deliver_post(tg, job, destination, part, post, ordinal):
     uid = int(job["uid"])
     _check_cancel(uid)
     if not _claim(job, _delivery_key(job["job_id"], destination, part), "delivery"):
-        _pin_final(tg, job, destination, part)
+        if part not in ("ongoing", "season-archive"):
+            _pin_final(tg, job, destination, part)
         return True
     key = _delivery_key(job["job_id"], destination, part)
     with telegram_limits.operation(lambda: _check_cancel(uid), _wait_checkpoint(job, key)):
-        if "_extra" in post:
+        if part == "ongoing":
+            result = change._telegram_with_retry(tg, "copyMessage", dict(post, chat_id=destination))
+        elif "_extra" in post:
             result = tg(*policy.extra_request(int(destination), post["_extra"]))
         else:
             result = anime._send_post_with_retry(tg, int(destination), post, int(ordinal), 0)
@@ -1490,16 +1520,17 @@ def _deliver_post(tg, job, destination, part, post, ordinal):
         raise _AutoUncertainDelivery(
             "{} was delivered, but its temporary checkpoint could not be saved. Do not replay automatically.".format(part)
         )
-    _pin_final(tg, job, destination, part, message_id)
+    if part not in ("ongoing", "season-archive"):
+        _pin_final(tg, job, destination, part, message_id)
     return True
 
 
-def _deliver_details_copy(tg, job, destination):
-    part = "starter-details"
+def _deliver_details_copy(tg, job, destination, part="starter-details"):
     uid = int(job["uid"])
     _check_cancel(uid)
     if not _claim(job, _delivery_key(job["job_id"], destination, part), "delivery"):
-        _pin_final(tg, job, destination, part)
+        if part == "starter-details":
+            _pin_final(tg, job, destination, part)
         return True
     key = _delivery_key(job["job_id"], destination, part)
     with telegram_limits.operation(lambda: _check_cancel(uid), _wait_checkpoint(job, key)):
@@ -1522,7 +1553,8 @@ def _deliver_details_copy(tg, job, destination):
         raise _AutoUncertainDelivery("Season Details copied without a returned Message ID.")
     if not _save_delivery(job, destination, part, message_id):
         raise _AutoUncertainDelivery("Season Details was copied but its checkpoint could not be saved.")
-    _pin_final(tg, job, destination, part, message_id)
+    if part == "starter-details":
+        _pin_final(tg, job, destination, part, message_id)
     return True
 
 
@@ -1615,6 +1647,20 @@ def _run_delivery(tg, job):
                         destination, position, total, episode, " → ".join(sequence)
                     ),
                 )
+    route = job.get("ongoing_route")
+    if route:
+        from features import ongoing_format
+        receipt = _delivery_record(job, destinations[-1], f"{end}:anime-template")
+        if not receipt or not receipt.get("message_id"):
+            raise _AutoUncertainDelivery("Check the last template receipt before publishing the ongoing post.")
+        post = {"from_chat_id": destinations[-1], "message_id": receipt["message_id"]}
+        if route.get("template"):
+            details_post["caption"], details_post["caption_entities"] = anime._replace_count_entities(
+                details_post["caption"], details_post["caption_entities"], position)
+            post.update(ongoing_format.render(route["template"], details_post))
+        post["reply_markup"] = {"inline_keyboard": [[dict(route["button"], url=route["link"], _preserve_button_content=True)]]}
+        for target in route["destinations"]:
+            _deliver_post(tg, job, int(target["id"]), "ongoing", post, position)
     return True
 
 
@@ -1686,7 +1732,16 @@ def _run_job(tg, job):
             if step == "scanning":
                 try:
                     if job.get("needs_preflight"):
-                        checked = _validate_configuration(tg, _settings(job))
+                        snapshot = dict(_settings(job))
+                        if job.get("route_names"):
+                            snapshot["delivery"] = job["configuration"]["anime_destinations"]
+                        checked = _validate_configuration(tg, snapshot)
+                        if job.get("archive_season"):
+                            from features import chats
+                            archive = checked["change_destinations"][0]
+                            _deliver_details_copy(tg, job, archive, "season-archive")
+                            receipt = _get_item(job["job_id"], _delivery_key(job["job_id"], archive, "season-archive"))
+                            chats.save_season(job["archive_season"], job["parsed_details"]["season"], archive, receipt["message_id"])
                         if not _save_job(job, configuration=checked, needs_preflight=False):
                             return
                     if job.get("convert_document_cover"):
@@ -2020,6 +2075,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return True
         job["source_chat_id"] = int(source_chat)
         job["first_id"] = int(source_id)
+        job["source_title_hint"] = _message_text(msg)[:1024]
         if not _save_job(job, step="last"):
             _panel(tg, job, "Could not save the range. Please resend this message.")
             return True
@@ -2052,6 +2108,12 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if not _save_job(job, step="details"):
             _panel(tg, job, "Could not save the range. Please resend this message.")
             return True
+        from features import chats
+        hint = _message_text(msg) or job.get("source_title_hint", "")
+        cached = chats.saved_details(tg, uid, hint)
+        if cached and change._cover_id(cached):
+            cached.update(chat=msg["chat"], **{"from": msg["from"]}, message_id=mid)
+            return handle_message(cached, tg, is_admin, admin_ids)
         _panel(
             tg, job,
             "AUTO · STEP 3/3\nFIRST and LAST saved.\nNow send the ORIGINAL Season Details post (the exact post with the Anime cover image and all details). It will be copied unchanged to the existing /anime destination only when Episode 1 is included.",
@@ -2095,6 +2157,26 @@ def handle_message(msg, tg, is_admin, admin_ids):
             # Queue only an immutable policy snapshot on the input path.
             job["configuration"] = {"change_destinations": list(cfg["processing"]),
                                     "anime_destinations": list(cfg["delivery"])}
+            from features import chats, ongoing, owner_settings
+            matched = chats.lookup(job["anime_name"])
+            if matched:
+                cid = matched["_id"]
+                targets = list(dict.fromkeys([cid, *cfg["delivery"]]))
+                job["configuration"]["anime_destinations"] = targets
+                job["route_names"] = ", ".join([matched["name"]] + [
+                    str(owner_settings._NAMES.get(str(t), t)) for t in targets[1:]])
+                ong = ongoing._load_settings(uid) or {}
+                if ong.get("button") and ong.get("destinations"):
+                    job["ongoing_route"] = dict(ong, link=matched["link"])
+                origin = msg.get("forward_origin") or {}
+                source = (origin.get("chat") or msg.get("forward_from_chat") or {}).get("id")
+                source_mid = origin.get("message_id") or msg.get("forward_from_message_id")
+                if source and source_mid:
+                    if not msg.get("_directory_cached"):
+                        chats.save_season(cid, parsed["season"], source, source_mid)
+                elif cfg["processing"]:
+                    job["archive_season"] = cid
+            job["detect_qualities"] = True
             job["needs_preflight"] = True
             job["auto_settings"] = cfg
             job["settings_revision"] = doc["revision"]

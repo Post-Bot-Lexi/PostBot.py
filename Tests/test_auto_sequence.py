@@ -155,3 +155,12 @@ class SequenceTests(unittest.TestCase):
         auto._mark_processed(self.job, -99, 101, 29, "480")
         with self.assertRaises(RuntimeError):
             auto._processed_ids_for_filebots(self.job, -99)
+
+    def test_four_dynamic_resolutions(self):
+        self.job["detect_qualities"] = True
+        assert self.scan([f"Episode {n}\nQuality: {q}" for n in range(1,4) for q in ("480p","720p","1080","2160p")])
+        assert tuple(auto._keys(self.job)) == ("480","720","1080","2160")
+
+    def test_detected_gap(self):
+        self.job["detect_qualities"] = True
+        assert not self.scan(["Episode 1 480p", "Episode 1 720p", "Episode 2 480p"])
