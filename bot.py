@@ -5959,11 +5959,11 @@ def _callback_impl(cq):
             has_separate_media=bool(_media_items_get(d)) or bool((d.get("edit_target") or {}).get("has_media"))
             editor_base=str(WEBHOOK_URL or "").strip().rstrip("/")
             if has_separate_media:
-                edit(cid,mid,"Remove the attached media before opening Virtual Editor.",[[btn("Remove Media",f"p_media_remove:{pid}",style="danger")],[btn("Back",f"p_title_menu:{pid}")]])
+                edit(cid,mid,"Virtual Editor needs a media-free draft\n\nRemove the attached media to continue editing this post in the Virtual Editor.",[[btn("Remove Media",f"p_media_remove:{pid}",style="danger")],[btn("Back",f"p_title_menu:{pid}")]])
             elif editor_base.startswith("https://"):
-                edit(cid,mid,"The Virtual Editor is ready. Open it using the button below.",[[btn("Open Virtual Editor",web_app=editor_base+"/post-editor?draft_id="+pid,emoji_key="6107391568757397054")],[btn("Back",f"p_title_menu:{pid}")]])
+                edit(cid,mid,"Virtual Editor ready\n\nOpen the editor to update this post's title, text, media layout and buttons.",[[btn("Open Virtual Editor",web_app=editor_base+"/post-editor?draft_id="+pid,emoji_key="6107391568757397054")],[btn("Back",f"p_title_menu:{pid}")]])
             else:
-                edit(cid,mid,"The Render HTTPS URL is not configured for the Virtual Editor.",[[btn("Back",f"p_title_menu:{pid}")]])
+                edit(cid,mid,"Virtual Editor unavailable\n\nSet the Render HTTPS URL in hosting before opening the editor for this post.",[[btn("Back",f"p_title_menu:{pid}")]])
         return
     if data.startswith("p_title:"):
         pid=data.split(":",1)[1]; d=draft_load(pid, uid)
@@ -6161,7 +6161,7 @@ def _callback_impl(cq):
         pid=data.split(":",1)[1];d=draft_load(pid,uid)
         if d:
             _prompt(uid,"post","button_add",mid=mid,pid=pid,row=0,return_cb=f"p_buttons:{pid}")
-            edit(cid,mid,"BUTTON TEXT\n\nSend button text; premium emoji is optional.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
+            edit(cid,mid,"BUTTON TEXT\n\nEnter the label exactly as it should appear on the published button.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
         return
     if data.startswith("p_btn_edit:"):
         parts=data.split(":")
@@ -6181,8 +6181,8 @@ def _callback_impl(cq):
                 step={"p_btn_text":"button_edit","p_btn_link":"button_link","p_btn_copy":"button_copy"}[kind]
                 _prompt(uid,"post",step,mid=mid,pid=pid,row=parts[2],button=parts[3],button_index=i,return_cb=f"p_btn_edit:{pid}:i:{i}")
                 if step=="button_edit":edit(cid,mid,_page_text("button_edit_prompt",**{"Current Button":str(_button_get(d,i).get("text") or "—")}),[[btn("Back",f"p_btn_edit:{pid}:i:{i}")]])
-                elif step=="button_link":edit(cid,mid,"BUTTON LINK\n\nSend a URL, or None to remove it.",[[btn("Back",f"p_btn_edit:{pid}:i:{i}")]])
-                else:edit(cid,mid,"BUTTON COPY\n\nSend the exact text to copy (1–256 characters).",[[btn("Back",f"p_btn_edit:{pid}:i:{i}")]])
+                elif step=="button_link":edit(cid,mid,"BUTTON LINK\n\nSend the destination URL for this button, or send None to remove the link.",[[btn("Back",f"p_btn_edit:{pid}:i:{i}")]])
+                else:edit(cid,mid,"BUTTON COPY\n\nSend the exact text this button should copy, using 1 to 256 characters.",[[btn("Back",f"p_btn_edit:{pid}:i:{i}")]])
         return
     if data.startswith(("p_btn_emoji:", "p_be_pick:", "p_be_set:", "p_be_clear:")):
         parts=data.split(":")
