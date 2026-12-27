@@ -447,12 +447,31 @@ class TaskMessages(ChatHarness):
         labels = [b["text"] for row in controls[-1]["reply_markup"]["inline_keyboard"] for b in row]
         self.assertIn("ᴀɴᴏᴛʜᴇʀ ᴅᴇꜱᴛɪɴᴀᴛɪᴏɴ", labels)
         self.assertNotIn("Use Last Destination", labels)
+        self.assertIn("❮❮ ʙᴀᴄᴋ", labels)
         self.check_controls()
         self.calls.clear()
         self.tap(last, "copyq:new:" + token)
         self.assertEqual(state["step"], "destination")
         self.assertEqual(state["destination_ids"], [])
         self.assertTrue(any("keyboard" in (body.get("reply_markup") or {}) for _, body in self.calls))
+
+    def test_copy_queue_back_edits_to_source_prompt(self):
+        state = self._destination()
+        self.message(4, text="private QA")
+        self.message(5, text="/done")
+        self.assertEqual(state["step"], "queue_confirm")
+        mid = state["progress_message_id"]
+        self.calls.clear()
+        self.tap(mid, "copyq:back:" + state["token"])
+        self.assertEqual(state["step"], "source")
+        self.assertEqual(state["progress_message_id"], mid)
+        edits = [(method, payload) for method, payload in self.calls if method == "editMessageText"]
+        self.assertEqual(len(edits), 1)
+        method, payload = edits[0]
+        self.assertEqual(payload["message_id"], mid)
+        self.assertIn("Last destination is selected", payload["text"])
+        self.assertFalse(payload["reply_markup"]["inline_keyboard"])
+        self.assertEqual(payload["parse_mode"], "HTML")
 
     def test_reopen_copy_forgets_destination(self):
         self._destination()
