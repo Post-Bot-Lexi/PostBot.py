@@ -1793,8 +1793,8 @@ _PROFILE_PAGES = {"admin_root", "user_root", "settings_root"}
 
 
 def _is_profile_panel(text):
-    return str(text).startswith(("<u><b>Mᴀɴᴀɢᴇ ʙᴏᴛ</b></u>\n\n<i>Name:",
-                                 "<u><b>Sᴇᴛᴛɪɴɢs</b></u>\n\n<i>Name:"))
+    return str(text).startswith(("<b><u>Mᴀɴᴀɢᴇ ʙᴏᴛ</u></b>\n\n<i>Name:",
+                                 "<b><u>Sᴇᴛᴛɪɴɢs</u></b>\n\n<i>Name:"))
 
 
 PAGE_TEXT_DEFINITIONS = {
