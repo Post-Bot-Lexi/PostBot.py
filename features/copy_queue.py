@@ -224,11 +224,10 @@ def _run(tg, uid, state, saved, event, send_range):
             elif not failed:
                 _transition(key, "ready", "reporting", report=report, unavailable=unavailable)
             status = "Paused. Check delivery before /cancel." if failed else "✨ Copy completed successfully."
-            final = task is saved[-1] and not failed
             if failed:
                 _items().update_one(key, {"$set": {"status": "review"}})
             with telegram_limits.cancellable(event):
-                text = status if final else "\n".join([title, status, *report])
+                text = "\n".join([title, status, *report]) if failed else status
                 edited = _edit(tg, uid, mid, text)
             if failed or not edited.get("ok"):
                 return
