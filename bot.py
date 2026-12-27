@@ -1577,7 +1577,9 @@ def command_panel_clear(uid, chat_id):
 
 def _page_key(text):
     first = str(text).strip().split("\n", 1)[0]
-    return re.sub(r"[^A-Z0-9]", "", _fontpost_render_ui_text(re.sub(r"<[^>]+>", "", first)).upper())
+    plain = _fontpost_render_ui_text(re.sub(r"<[^>]+>", "", first)).translate(ui_format.SMALL)
+    key = re.sub(r"[^A-Z0-9]", "", plain.upper())
+    return "BOTSETTINGS" if key == "SETTINGS" and "✰ ɴᴀᴍᴇ:" in str(text) else key
 
 
 def _feature_panel_call(feature, method_name, *args):
@@ -1678,7 +1680,7 @@ def edit(chat_id, message_id, text, keyboard=None, uid=None, entities=None):
             return send(chat_id, text, **({"entities": entities} if entities else {}))
         key = _page_key(text)
         parent = PAGE_PARENTS.get(chat_id)
-        root = key.startswith("POSTBUILDER") and "ᴡᴏʀᴋsᴘᴀᴄᴇ" in str(text) or key == "PREMIUMPOSTS"
+        root = key in {"MANAGEBOT", "PREMIUMPOSTS"}
         direct = root or (DIRECT_PAGES.get(chat_id) == key and
                           (key.endswith("SETTINGS") or key in {"POST", "FONT", "EDITPOST", "REPLACEMEDIA",
                                                               "MTPROTOSETUP", "FILEBOTS", "USERS", "NONUSERMESSAGE"}) and
@@ -1696,7 +1698,7 @@ def edit(chat_id, message_id, text, keyboard=None, uid=None, entities=None):
     if keyboard is not None:
         text = _fontpost_render_ui_text(_ensure_page_separator(text))
     payload = {"chat_id": chat_id, "message_id": message_id, "text": text}
-    if "POST BUILDER" in str(text) and "cʜᴏᴏsᴇ ᴀ ᴡᴏʀᴋsᴘᴀᴄᴇ." in str(text):
+    if _is_profile_panel(text):
         payload["link_preview_options"] = {"is_disabled": True}
         payload["disable_web_page_preview"] = True
     if entities:
@@ -1749,7 +1751,7 @@ def send(chat_id, text, keyboard=None, **extra):
         text=_ensure_page_separator(text)
         text=_fontpost_render_ui_text(text)
     payload={"chat_id":chat_id,"text":text,**extra}
-    if "POST BUILDER" in str(text) and "cʜᴏᴏsᴇ ᴀ ᴡᴏʀᴋsᴘᴀᴄᴇ." in str(text):
+    if _is_profile_panel(text):
         payload["link_preview_options"] = {"is_disabled": True}
         payload["disable_web_page_preview"] = True
     if "<tg-emoji" in str(text) or re.search(r"<(?:a|b|strong|i|em|u|ins|s|strike|del|code|pre|tg-spoiler|blockquote)\b",str(text)):
@@ -2123,9 +2125,19 @@ def _lookup_source_keyboards(chat_id, first_id, last_id):
     return found
 
 
+_START_PANEL = "Manage Bot\n\n<i>✰ ɴᴀᴍᴇ: {bot_mention}</i>\n\n<i>Start Using Bot Features Using the Buttons Below.</i>"
+_PROFILE_PAGES = {"admin_root", "user_root", "settings_root"}
+
+
+def _is_profile_panel(text):
+    return str(text).startswith(("<u><b>Mᴀɴᴀɢᴇ ʙᴏᴛ</b></u>\n\n<i>✰ ɴᴀᴍᴇ:",
+                                 "<u><b>Sᴇᴛᴛɪɴɢs</b></u>\n\n<i>✰ ɴᴀᴍᴇ:"))
+
+
 PAGE_TEXT_DEFINITIONS = {
-    "admin_root": ("ADMIN", '<u><b>POST BUILDER</b></u> <b><i>{bot_mention}</i></b>\n\n<i>Create, import, edit, format, preview, and publish posts using the controls available below.</i>\n\n<i>cʜᴏᴏsᴇ ᴀ ᴡᴏʀᴋsᴘᴀᴄᴇ.</i>', []),
-    "user_root": ("USER PANEL", "<tg-emoji emoji-id=\"5807891773946598031\">❤</tg-emoji> PREMIUM POSTS\n━━━━━━━━━━━━━━━━━━\n\nChoose Font to format text or Post to create and publish a post.", []),
+    "admin_root": ("ADMIN", _START_PANEL, []),
+    "user_root": ("USER PANEL", _START_PANEL, []),
+    "settings_root": ("SETTINGS", "Settings\n\n<i>✰ ɴᴀᴍᴇ: {bot_mention}</i>\n\n<i>Configure Bot Settings Using the Buttons Below.</i>", []),
     "nonuser_message": ("NON-USER MESSAGE", "<tg-emoji emoji-id=\"5929331428780151040\">🚫</tg-emoji> NON-USER MESSAGE\n\nCᴜʀʀᴇɴᴛ Mᴇssᴀɢᴇ:\n{Current Message}", ["Current Message"]),
     "font_menu": ("FONT", "<tg-emoji emoji-id=\"6107391568757397054\">🔄</tg-emoji> FONT\n━━━━━━━━━━━━━━━━━━\n\n<tg-emoji emoji-id=\"5258477770735885832\">📄</tg-emoji> {Font Count} FONT STYLES\n\nSelect a font style to apply to the text you send next.", ["Font Count"]),
     "font_prompt": ("FONT INPUT", "<tg-emoji emoji-id=\"6107391568757397054\">🔄</tg-emoji> FONT\n\nSᴇʟᴇᴄᴛᴇᴅ: {Selected Style}\n\nSend the text you want to format in the selected style.", ["Selected Style"]),
@@ -2294,7 +2306,7 @@ def _page_text(key, **details):
     if not item:
         return ""
     values = {str(k): str(v) for k, v in details.items()}
-    if str(key) == "admin_root":
+    if str(key) in _PROFILE_PAGES:
         # This value is generated from Telegram getMe and safely HTML-escaped
         # inside _bot_mention; never accept caller-supplied markup here.
         values["bot_mention"] = _bot_mention()
@@ -2313,7 +2325,7 @@ def _page_text(key, **details):
                 value = normalized.get(alias, "—") if alias else "—"
         # The bot mention is generated internally from getMe and escaped by
         # _bot_mention; every other dynamic value remains escaped as plain text.
-        if str(key) == "admin_root" and raw == "bot_mention":
+        if str(key) in _PROFILE_PAGES and raw == "bot_mention":
             return value
         # Telegram <code> is monospace and tap-to-copy; escape the value so
         # user-supplied text can never become UI HTML.
@@ -2441,9 +2453,8 @@ def _fontpost_replace_unknown_emojis(value):
 def _fontpost_render_ui_text(value):
     """Remove unsupported custom-emoji wrappers without corrupting text."""
     text = str(value or "")
-    if text.startswith("<u><b>POST BUILDER</b></u> <b><i>"):
-        heading, sep, rest = text.partition("\n")
-        return heading + sep + _fontpost_render_ui_text(rest)
+    if _is_profile_panel(text):
+        return text
     # Keep inner fallback text; headings sometimes store their first letter
     # inside a Premium Emoji tag.
     text = re.sub(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", r"\1", text, flags=re.I | re.S)
@@ -3784,7 +3795,7 @@ def settings_menu_rows():
 def settings_menu(uid, chat_id, mid=None):
     if not is_admin(uid):
         return False
-    text = "<b><u>BOT SETTINGS</u></b>\n\n<i>Choose which settings to change.</i>"
+    text = _page_text("settings_root")
     rows = settings_menu_rows()
     if mid:
         return edit(chat_id, mid, text, rows, uid=uid)
@@ -6904,7 +6915,7 @@ def callback(cq):
                 DIRECT_PAGES.pop(cid, None)
         elif data.startswith(("admin_feature:", "settings_feature:")) or data in {"post", "font", "users", "nonuser_message"}:
             parent = "settings" if (data.startswith("settings_feature:") or
-                "BOT SETTINGS" in str(message.get("text") or "").upper() or
+                _page_key(message.get("text")) == "BOTSETTINGS" or
                 DIRECT_PAGES.get(cid) == "BOTSETTINGS") else PAGE_PARENTS.get(cid, "root")
             PAGE_PARENTS[cid] = parent
         return _callback_impl(cq)

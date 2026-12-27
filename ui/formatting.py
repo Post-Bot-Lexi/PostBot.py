@@ -70,8 +70,29 @@ def _guidance(heading, rows):
         return "Use the Add button to include another item in this list."
     if any(is_back(b) for b in buttons):
         return "Tap Back to return to the previous page without making further changes."
-    name = html.unescape(TAG.sub("", heading)).strip().lower()
+    name = html.unescape(TAG.sub("", heading)).strip().translate(SMALL).lower()
     return f"Select one of the options below to continue with {name or 'this task'}."
+
+
+_HEADING_CAPS = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ")
+
+
+def panel_heading(value):
+    """Style only visible heading letters, preserving links, entities and IDs."""
+    first = True
+
+    def convert(match):
+        nonlocal first
+        if match[1]:
+            return match[1]
+        word = match[2].translate(SMALL).lower()
+        if first:
+            first = False
+            return word[0].upper() + word[1:].translate(_HEADING_CAPS)
+        return word.translate(_HEADING_CAPS)
+
+    return re.sub(r"(<a\b[^>]*>.*?</a>|<code>.*?</code>|<[^>]+>|&(?:\w+|#\d+);|@\w+|https?://\S+)"
+                  r"|([a-zᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡˣʏᴢ]+)", convert, value, flags=re.I)
 
 
 def panel(value, title=None, *, rows=None):
@@ -80,14 +101,8 @@ def panel(value, title=None, *, rows=None):
     if title and not re.search(r"<(?:b|strong|u|ins)>", first, re.I) and (
             not rest or len(first) > 72 or first.startswith("<i>")):
         first, rest = title, value
-    # The homepage has a mixed-format heading built from a trusted, escaped
-    # Telegram bot profile. Preserve it across repeated panel normalization.
-    if first.startswith("<u><b>POST BUILDER</b></u> <b><i>") and first.endswith("</i></b>"):
-        return first + ("\n\n" + _italic(rest.strip()) if rest.strip() else "")
-    # Do not uppercase hrefs, HTML entities, usernames or case-sensitive values.
     first = re.sub(r"</?(?:b|strong|u|ins|i|em)>", "", first, flags=re.I).strip()
-    heading = re.sub(r"(<a\b[^>]*>.*?</a>|<code>.*?</code>|<[^>]+>|&(?:\w+|#\d+);|@\w+|https?://\S+)|([^<@&]+)",
-                     lambda m: m[1] or m[2].translate(SMALL).upper(), first, flags=re.I)
+    heading = panel_heading(first)
     heading = "".join(part if i % 2 else _escaped(part)
                       for i, part in enumerate(TAG.split(heading)))
     rest = re.sub(r"(?m)^\s*━{4,}\s*$", "", rest).strip()
@@ -99,6 +114,9 @@ def panel(value, title=None, *, rows=None):
 
 def prompt(value, *, success=None, html_mode=True):
     value = str(value or "")
+    if html_mode:
+        value = re.sub(r"^((?:<b><u>|<u><b>))(.+?)(</u></b>|</b></u>)",
+                       lambda m: m[1] + panel_heading(m[2]) + m[3], value)
     plain = TAG.sub("", value).strip().split("\n", 1)[0].translate(SMALL)
     if success is None:
         success = (plain.startswith(("✅", "✔")) or SUCCESS.search(plain)) and not NEGATIVE.search(plain)

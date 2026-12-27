@@ -73,7 +73,7 @@ class OwnerChat(ChatHarness):
         first = self.calls[0][1]
         self.assertEqual(self.calls[0][0], "sendMessage")
         self.assertEqual(self.back(first), [])
-        self.assertEqual(first["text"], "<u><b>POST</b></u>\n\n<i>Create a post, edit a saved draft, or preview it before publishing.</i>")
+        self.assertEqual(first["text"], "<u><b>Pᴏsᴛ</b></u>\n\n<i>Create a post, edit a saved draft, or preview it before publishing.</i>")
         self.tap(401, "post_import")
         self.assertEqual(self.back(self.calls[-1][1]), ["post"])
         self.tap(401, "post")
@@ -219,7 +219,7 @@ class OwnerChat(ChatHarness):
             self.assertEqual(sent[1]["text"], "<i>Select a option below.👇</i>")
             picker = sent[0]
             self.assertNotIn("reply_markup", picker)
-            self.assertIn("DESTINATION SELECTION", picker["text"])
+            self.assertIn("Dᴇsᴛɪɴᴀᴛɪᴏɴ sᴇʟᴇᴄᴛɪᴏɴ", picker["text"])
             self.assertNotIn("_ui_picker", picker)
             self.assertEqual(bot._forward_feature._STATES[self.uid]["progress_message_id"], 401)
 
@@ -248,7 +248,7 @@ class OwnerChat(ChatHarness):
 class Presentation(unittest.TestCase):
     def test_mixed_html_and_small_caps(self):
         text = formatting.panel("main heading\n\nHello <code>Ab</code> and <b>World</b> ᴄᴀᴘꜱ")
-        self.assertEqual(text, "<u><b>MAIN HEADING</b></u>\n\n<i>Hello</i> <code>Ab</code> <i>and</i> <b><i>World</i></b> <i>ᴄᴀᴘꜱ</i>")
+        self.assertEqual(text, "<u><b>Mᴀɪɴ ʜᴇᴀᴅɪɴɢ</b></u>\n\n<i>Hello</i> <code>Ab</code> <i>and</i> <b><i>World</i></b> <i>ᴄᴀᴘꜱ</i>")
         self.assertEqual(formatting.panel(text), text)
         self.assertEqual(bot.btn("✚ Add Link", "add")["text"], "✚ ᴀᴅᴅ ʟɪɴᴋ")
         self.assertEqual(bot.btn("❮❮ Back", "back")["text"], "❮❮ ʙᴀᴄᴋ")
@@ -777,7 +777,7 @@ class UniversalPrivateUI(ChatHarness):
         for label in ("Confirm", "Back", "Add Item", "Preview", "Remove", "Start", "Edit"):
             rows = [[bot.btn(label, "sample")]]
             text = formatting.panel("settings\n\nDraft", rows=rows)
-            self.assertTrue(text.startswith("<u><b>SETTINGS</b></u>\n\n<i>"))
+            self.assertTrue(text.startswith("<u><b>Sᴇᴛᴛɪɴɢs</b></u>\n\n<i>"))
             self.assertGreaterEqual(len(re.sub("<[^>]+>", "", text.split("\n\n", 1)[1])), 48)
             self.assertEqual(formatting.panel(text, rows=rows), text)
             self.assertNotIn("Could not open settings.", text)
