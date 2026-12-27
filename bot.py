@@ -5963,7 +5963,7 @@ def _callback_impl(cq):
             elif editor_base.startswith("https://"):
                 edit(cid,mid,"Virtual Editor ready\n\nOpen the editor to update this post's title, text, media layout and buttons.",[[btn("Open Virtual Editor",web_app=editor_base+"/post-editor?draft_id="+pid,emoji_key="6107391568757397054")],[btn("Back",f"p_title_menu:{pid}")]])
             else:
-                edit(cid,mid,"Virtual Editor unavailable\n\nSet the Render HTTPS URL in hosting before opening the editor for this post.",[[btn("Back",f"p_title_menu:{pid}")]])
+                edit(cid,mid,"Virtual editor unavailable\n\nSet the Render HTTPS URL in hosting before opening the editor for this post.",[[btn("Back",f"p_title_menu:{pid}")]])
         return
     if data.startswith("p_title:"):
         pid=data.split(":",1)[1]; d=draft_load(pid, uid)
