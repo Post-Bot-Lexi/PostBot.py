@@ -141,7 +141,7 @@ class RecoveryTests(TestCase):
         def tg(method, payload):
             if method == "copyMessage":
                 sent.append(payload["message_id"])
-            if method == "editMessageText" and "Complete" in payload["text"]:
+            if method == "editMessageText" and "Copy completed successfully" in payload["text"]:
                 reports.append(payload["message_id"])
                 if len(reports) == 1:
                     raise SystemExit
