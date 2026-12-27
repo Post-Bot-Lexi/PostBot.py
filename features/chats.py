@@ -11,7 +11,8 @@ store = None
 CAPS = str.maketrans("ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡˣʏᴢ", "abcdefghijklmnopqrstuvwxyz")
 LINK = re.compile(r'https://t\.me/[a-z][a-z0-9_]{2,28}bot\?start=[a-z0-9_-]{1,64}(?![a-z0-9_-])', re.I)
 NUMBER = re.compile(r'(?<!\w)-?\d{6,16}(?!\w)')
-ADD = "ᴀᴅᴅᴇᴅ ᴄʜᴀᴛs"
+CHECK = "ᴄʜᴇᴄᴋ ᴄʜᴀᴛꜱ"
+BULK = "Send one chat per line across as many messages as needed. Tap Check Chats when the list is complete."
 
 
 def clean(value):
@@ -75,7 +76,7 @@ def page(ui, uid, mid, index=0, cid=None):
         nav.append(ui.btn("Next", f"cfg:open:chats:{index+8}"))
     if nav:
         rows.append(nav)
-    rows += [[ui.btn("✚ Add chat", f"cfg:add:chats:{index}")], [ui.btn("Back", "settings")]]
+    rows += [[ui.btn("✚ Add chat", f"cfg:add:chats:{index}"), ui.btn("Import list", f"cfg:bulk:chats:{index}")], [ui.btn("Back", "settings")]]
     return _panel(ui, uid, mid, "Chats", f"Manage delivery chats, Link Bot URLs and saved season messages.\nSaved chats: {len(items)}", rows)
 
 
@@ -91,8 +92,10 @@ def callback(ui, uid, mid, action, args):
                [[ui.btn("Back", f"cfg:view:chats:{index}:{cid}")]])
     else:
         state["picker"] = True
-        ui.picker_prompt(uid, mid, "Send the chat name, chat ID and Link Bot URL in any order. Use one line per chat.")
-        picker.open_keyboard(ui.tg, uid, picker.keyboard(state, confirm=False, controls=(picker.BACK,)))
+        bulk = action == "bulk"
+        ui.picker_prompt(uid, mid, BULK if bulk else "Send the chat name, chat ID and Link Bot URL in any order. Use one line per chat.")
+        controls = (CHECK, picker.BACK) if bulk else (picker.BACK,)
+        picker.open_keyboard(ui.tg, uid, picker.keyboard(state, confirm=False, controls=controls))
     ui._set_session(uid, state)
 
 
@@ -109,6 +112,17 @@ def receive(ui, uid, state, msg):
         save_season(cid, match[1], cid, int(match[3]))
     else:
         from . import anime
+        if state["action"] == "bulk":
+            parts = state.setdefault("parts", [])
+            if text != CHECK:
+                if msg.get("chat_shared") or msg.get("forward_origin") or not text:
+                    return ui.send(uid, "<i>Send one line per chat, including the chat ID and Link Bot URL.</i>")
+                parts.extend(s for s in text.splitlines() if s.strip())
+                ui._set_session(uid, state)
+                return ui.picker_prompt(uid, mid, f"{BULK}\nRows received: {len(parts)}")
+            if not parts:
+                return ui.send(uid, "<i>Send the chat list first.</i>")
+            text = "\n".join(parts)
         lines = [s for s in text.splitlines() if s.strip()] or [""]
         if msg.get("forward_origin") or msg.get("forward_from_chat") or msg.get("chat_shared") or (
                 len(lines) == 1 and isinstance(picker.chat_reference(text), str) and not LINK.search(text)):
@@ -118,7 +132,7 @@ def receive(ui, uid, state, msg):
             lines = [str(shared["chat_id"])]
         if cid and len(lines) != 1:
             return ui.send(uid, "<i>Edit one chat at a time.</i>")
-        check = ui.send(uid, "<i>Checking...</i>") if len(lines) > 1 else {}
+        check = ui.send(uid, "<i>Checking...</i>") if len(lines) > 1 or state["action"] == "bulk" else {}
         failed, bot = [], None
         for i, line in enumerate(lines, 1):
             try:
@@ -139,13 +153,13 @@ def receive(ui, uid, state, msg):
                     name = actual or name
                 missing = [k for k, v in (("chat ID", target), ("chat name", name or not target), ("Link Bot URL", link)) if not v]
                 if missing:
-                    if len(lines) == 1:
+                    if len(lines) == 1 and state["action"] != "bulk":
                         state.update(target=target, name=name, link=link)
                         ui._set_session(uid, state)
                     raise ValueError("Send the " + " and ".join(missing) + ".")
                 store.update_one({"_id": target}, {"$set": {"name": name, "key": key(name), "link": link}}, upsert=True)
             except ValueError as exc:
-                if len(lines) == 1:
+                if len(lines) == 1 and state["action"] != "bulk":
                     return ui.send(uid, "<i>" + html.escape(str(exc)) + "</i>")
                 failed.append(str(i))
         if check and (check.get("result") or {}).get("message_id"):

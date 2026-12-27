@@ -44,3 +44,21 @@ def test_last_mapped_poster_only():
         assert len(calls) == 1 and calls[0][5] == 2
         assert calls[0][4]["from_chat_id"] == -2 and calls[0][4]["message_id"] == 70
         assert calls[0][4]["reply_markup"]["inline_keyboard"][0][0]["text"] == "My Label"
+
+
+def test_directory_multimessage_import():
+    from features import anime
+    ui = Mock()
+    ui.send.return_value = {"ok": True, "result": {"message_id": 22}}
+    state = {"mid": 4, "index": 0, "action": "bulk"}
+    db = Mock()
+    def verify(tg, cid, bot):
+        return True, "", {"title": f"Sky {-cid-1002100000000} Hindi"}, 55
+    with patch.object(chats, "store", db), patch.object(chats, "page"), patch.object(anime, "_validate_target", verify), patch.object(chats.picker, "can_manage", return_value=True):
+        for batch in range(4):
+            text = "\n".join(f"{i+1}. Sky {i} / -100{2100000000+i} / https://t.me/DemoBot?start=Sample{i}" for i in range(batch*40,batch*40+40))
+            chats.receive(ui, 7, state, {"text":text})
+        db.update_one.assert_not_called()
+        chats.receive(ui, 7, state, {"text":chats.CHECK})
+        assert db.update_one.call_count == 160
+        assert sum(c.args[1] == "<i>Checking...</i>" for c in ui.send.call_args_list) == 1
