@@ -108,8 +108,7 @@ class UniversalPickerTests(unittest.TestCase):
                 destination_picker.selection(tg, 42, {}, {"text": "t.me/SampleChat"})
 
     def test_exact_opening_order_and_two_chat_options(self):
-        from features import addadmin
-        for markup in (destination_picker.keyboard({}, confirm=False), addadmin._chat_picker()):
+        for markup in (destination_picker.keyboard({}, confirm=False),):
             choices = [b for row in markup["keyboard"] for b in row if b.get("request_chat")]
             self.assertEqual([b["text"] for b in choices], ["Cʜᴀɴɴᴇʟ", "Gʀᴏᴜᴘ"])
             self.assertEqual([b["request_chat"]["chat_is_channel"] for b in choices], [True, False])

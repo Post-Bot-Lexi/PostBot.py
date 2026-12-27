@@ -20,6 +20,8 @@ class Installation(ChatHarness):
         self.stack.enter_context(patch.object(scan, "_STATES", {}))
 
     def test_hidden_settings_and_owner_actions(self):
+        self.assertFalse({"/access_settings","/add_admin"} & bot.OWNER_COMMANDS)
+        self.assertIn("/nonuser_message_settings", bot.OWNER_COMMANDS)
         visible = {k for k, v in bot.BOT_COMMANDS}
         self.assertFalse(any(k.endswith("settings") for k in visible))
         self.assertFalse(visible & {"export", "replace_links"})
@@ -138,10 +140,10 @@ class Installation(ChatHarness):
             self.message(1, text="/caption_settings")
             self.tap(401, "cfg:toggle:edit")
             self.message(2, text="/export")
-        self.assertEqual(self.calls, [])
+        self.assertEqual(sum(m=="sendMessage" for m,_ in self.calls), 2)
 
     def test_admin_requires_password_and_menu_is_clean(self):
-        self.message(1, text="/add_admin")
+        self.message(1, text="/nonuser_message_settings")
         self.assertEqual(bot._session(self.uid)["flow"], "password")
         rows = str(setup.rows(bot))
         self.assertNotIn("settings", rows)
@@ -223,18 +225,18 @@ class Installation(ChatHarness):
             self.assertFalse({"settings","users","nonuser_message","admin_feature:drafts"} &
                              {b["callback_data"] for row in panel for b in row})
         self.assertNotIn("admin_feature:details", str(setup.rows(bot)))
-        with patch.object(bot, "users_menu") as menu, patch.dict(os.environ, PASS="wrong"), \
+        with patch.object(bot, "nonuser_settings") as menu, patch.dict(os.environ, PASS="wrong"), \
                 patch.object(setup, "default_password_matches", side_effect=lambda value: value == b"matching"):
-            self.message(10, text="/access_settings")
+            self.message(10, text="/nonuser_message_settings")
             self.assertEqual(bot._session(self.uid)["flow"], "password")
             self.tap(self.last, "users")
             self.tap(self.last, "cfg:open:access")
             menu.assert_not_called()
             os.environ["PASS"] = "matching"
             with patch.object(bot, "ADMIN_IDS", set()):
-                self.message(11, text="/access_settings")
+                self.message(11, text="/nonuser_message_settings")
             menu.assert_not_called()
-            self.message(12, text="/access_settings")
+            self.message(12, text="/nonuser_message_settings")
             menu.assert_called_once_with(self.uid)
             self.message(13, text="/start")
             self.tap(self.last, "public_toggle")

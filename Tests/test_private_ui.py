@@ -198,12 +198,12 @@ class OwnerChat(ChatHarness):
                 self.assertEqual(self.calls[-1][1]["reply_markup"], keyboard)
 
     def test_restricted_start_is_replied_to_before_cleanup(self):
-        with patch.object(bot, "ADMIN_IDS", set()), patch.object(bot, "_public_mode", return_value=False), \
+        with patch.object(bot, "ADMIN_IDS", set()), \
                 patch.object(bot, "has_access", return_value=False), \
                 patch.object(bot, "_nonuser_message_payload", return_value=("Access is restricted.", [])):
-            for name in ("/admin", "/owner", "/replace_media", "/post"):
+            for name in ("hello", "/unknown", "/replace_media", "/post"):
                 self.message(4, text=name)
-            self.assertFalse(self.calls)
+            self.assertEqual(sum(m=="sendMessage" for m,_ in self.calls), 4)
             self.message(5, text="/start")
             self.assertEqual(self.calls[0][0], "sendMessage")
             self.assertIn(5, self.calls[-1][1]["message_ids"])
@@ -304,7 +304,7 @@ class TaskMessages(ChatHarness):
 
     def setUp(self):
         super().setUp()
-        from features import anime, auto, change, copy_queue, forward, addadmin
+        from features import anime, auto, change, copy_queue, forward
         from core.mongo_storage import _MemoryCollection
         self.auto, self.change, self.anime = auto, change, anime
         self.copy, self.forwarder = copy_queue, forward
@@ -319,7 +319,7 @@ class TaskMessages(ChatHarness):
             self.stack.enter_context(patch.object(feature, "_STATES", {}))
         for mod, names in [(anime, ("_DB_COLLECTION", "_QUEUE_COLLECTION", "_QUEUE_ITEMS_COLLECTION")),
                            (change, ("_QUEUE_COLLECTION", "_QUEUE_ITEMS_COLLECTION")),
-                           (auto, ("_JOBS", "_ITEMS", "_SETTINGS")), (addadmin, ("_COLLECTION",)),
+                           (auto, ("_JOBS", "_ITEMS", "_SETTINGS")),
                            (copy_queue, ("_ITEMS",))]:
             for name in names:
                 self.stack.enter_context(patch.object(mod, name, _MemoryCollection()))

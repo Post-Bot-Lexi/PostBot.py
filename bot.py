@@ -1668,7 +1668,7 @@ def _settings_row(key):
     if not supabase:
         return None
     try:
-        if key in {"public_mode", "non_user_message"} and hasattr(supabase, "raw_db"):
+        if key in {"non_user_message"} and hasattr(supabase, "raw_db"):
             saved = supabase.raw_db["settings"].find_one({"_id": "general"}) or {}
             if key in saved:
                 return saved[key]
@@ -1694,7 +1694,7 @@ def _save_setting(key, value, actor_uid=None):
     if key == "emoji_packs":
         return False
     try:
-        if key in {"public_mode", "non_user_message"} and hasattr(supabase, "raw_db"):
+        if key in {"non_user_message"} and hasattr(supabase, "raw_db"):
             supabase.raw_db["settings"].update_one({"_id": "general"}, {"$set": {key: value}}, upsert=True)
         else:
             supabase.table("bot_settings").upsert({
@@ -1814,14 +1814,6 @@ PAGE_TEXT_DEFINITIONS = {
     "colour_picker": ("BUTTON STYLE", "BUTTON STYLE\n\nButton: {Button Name}\nCurrent: {Current Style}\n\nChoose how this button should appear on the published post.", ["Button Name","Current Style"]),
     "destination_menu": ("DESTINATION", "DESTINATION\n━━━━━━━━━━━━━━━━━━\n\nType: {Destination Type}\nID: {Destination ID}\n\nSelect a channel or group, forward a post, or send its link or ID.", ["Destination Type","Destination ID"]),
     "preview": ("POST PREVIEW", "POST PREVIEW\n\nReview the caption, media and buttons as they will appear in the post.", []),
-    "users_menu": ("USERS", "USERS\n━━━━━━━━━━━━━━━━━━\n\nManage authorized users, access, and saved drafts.", []),
-    "users_add_menu": ("ADD USER", "ADD USER\n━━━━━━━━━━━━━━━━━━\n\nEnter a numeric Telegram user ID to grant access to the bot.", []),
-    "users_add_id": ("ADD USER — ID", "ADD USER\n\nSend the numeric Telegram ID of the user who needs access.", []),
-    "users_list": ("USER LIST", "USER LIST\n━━━━━━━━━━━━━━━━━━\n\nAuthorized users: {User Count}\n\nSelect a user to check their access and saved drafts.", ["User Count"]),
-    "user_details": ("USER DETAILS", "USER DETAILS\n━━━━━━━━━━━━━━━━━━\n\nName: {Name}\nUsername: {Username}\nTelegram ID: {Telegram ID}\nAdded: {Added}\nSource: {Source}\nExpiry: {Expiry}", ["Name","Username","Telegram ID","Added","Source","Expiry"]),
-    "user_drafts": ("USER DRAFTS", "USER DRAFTS\n━━━━━━━━━━━━━━━━━━\n\nDrafts: {Draft Count}\n\nSelect a saved post to review its content and publishing destination.", ["Draft Count"]),
-    "user_remove_confirm": ("PERMANENT REMOVE", "PERMANENT REMOVE\n━━━━━━━━━━━━━━━━━━\n\nRemove {Name} ({Telegram ID})? This permanently deletes access and saved drafts.", ["Name","Telegram ID"]),
-    "user_added": ("USER ADDED", "USER ADDED\n\n{Name}\n{Username}\nID: {Telegram ID}\n\nThis user can now open the bot and work with their saved drafts.", ["Name","Username","Telegram ID"]),
     "post_name_prompt": ("POST NAME", "NAME\n\nCurrent: {Post Name}\n\nSend a name to identify this post in your saved drafts.", ["Post Name"]),
     "post_title_prompt": ("TITLE", "TITLE\n\nSend the title exactly as it should appear on the post.", []),
     "button_add_prompt": ("ADD BUTTON", "ADD BUTTON\n\nFormat: <code>Button Text | URL</code>. Premium emoji codes are optional.", []),
@@ -2023,6 +2015,10 @@ def is_admin(uid):
     return int(uid or 0) in ADMIN_IDS
 
 
+def has_access(uid):
+    return is_admin(uid)
+
+
 def _user_row(uid):
     if not supabase:
         return None
@@ -2039,156 +2035,6 @@ def _user_row(uid):
     except Exception as exc:
         print(f"USER LOOKUP ERROR: {exc}", flush=True)
         return None
-
-
-def _expiry_dt(value):
-    if not value:
-        return None
-    try:
-        raw=str(value).replace("Z","+00:00")
-        dt=datetime.fromisoformat(raw)
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except Exception:
-        return None
-
-
-def _effective_user_active(row,persist=True):
-    if not row or row.get("is_root_admin") or not row.get("active"):
-        return False
-    expiry=_expiry_dt(row.get("expires_at"))
-    if expiry and expiry <= datetime.now(timezone.utc):
-        if persist and supabase:
-            try:
-                stamp=datetime.now(timezone.utc).isoformat()
-                supabase.table("bot_users").update({"active":False,"updated_at":stamp}).eq("telegram_id",int(row["telegram_id"])).eq("is_root_admin",False).execute()
-                row["active"]=False
-            except Exception as exc:
-                print(f"USER EXPIRY UPDATE ERROR: {exc}",flush=True)
-        return False
-    return True
-
-
-def is_user_access(uid):
-    return _effective_user_active(_user_row(uid))
-
-
-def _public_mode():
-    return bool(_setting("public_mode", False))
-
-def _sync_public_mode_users(enabled):
-    """Enable/disable only users created automatically by Public Mode."""
-    if not supabase:
-        return False
-    try:
-        now=datetime.now(timezone.utc).isoformat()
-        if enabled:
-            # Re-activate previous Public Mode users without touching users
-            # that were manually added by an admin.
-            supabase.table("bot_users").update({
-                "active": True,
-                "expires_at": None,
-                "updated_at": now,
-            }).eq("is_root_admin", False).eq("added_by", 0).execute()
-        else:
-            # Public Mode users are permanently marked by added_by=0.
-            # Blocking preserves every user/draft/activity record.
-            supabase.table("bot_users").update({
-                "active": False,
-                "updated_at": now,
-            }).eq("is_root_admin", False).eq("added_by", 0).eq("active", True).execute()
-        with CACHE_LOCK:
-            ACCESS_CACHE.clear()
-        return True
-    except Exception as exc:
-        print(f"PUBLIC MODE USER SYNC ERROR: {exc}", flush=True)
-        return False
-
-def _ensure_public_user(uid, msg=None):
-    if not supabase or is_admin(uid):
-        return True
-    try:
-        row=_user_row(uid)
-        # Public-mode users are marked with added_by=0. They may be
-        # reactivated when Public Mode is enabled again. Manually-added users
-        # keep their own admin-controlled access state.
-        if row and not row.get("active") and int(row.get("added_by") or 0) != 0:
-            return False
-
-        info=_telegram_user(msg or {}) if msg else {}
-        stamp=datetime.now(timezone.utc).isoformat()
-
-        if row:
-            # Do not write to MongoDB on every Public Mode message. Only
-            # re-activate an auto-created user or fill missing profile fields.
-            update={}
-            if not row.get("active") and int(row.get("added_by") or 0) == 0:
-                update["active"]=True
-                update["expires_at"]=None
-            if not str(row.get("username") or "").strip() and info.get("username"):
-                update["username"]=info["username"]
-            if not str(row.get("first_name") or "").strip() and info.get("first_name"):
-                update["first_name"]=info["first_name"]
-            if not str(row.get("last_name") or "").strip() and info.get("last_name"):
-                update["last_name"]=info["last_name"]
-            if update:
-                update["updated_at"]=stamp
-                supabase.table("bot_users").update(update).eq("telegram_id",int(uid)).eq("is_root_admin",False).execute()
-                _invalidate_access(uid)
-            return True
-
-        # New Public Mode users are inserted once; subsequent messages are
-        # read-only on the access path unless profile fields are incomplete.
-        payload={
-            "telegram_id":int(uid),
-            "username":info.get("username"),
-            "first_name":info.get("first_name"),
-            "last_name":info.get("last_name"),
-            "is_root_admin":False,
-            "active":True,
-            "expires_at":None,
-            "added_by":0,
-            "added_at":stamp,
-            "updated_at":stamp,
-        }
-        supabase.table("bot_users").upsert(payload,on_conflict="telegram_id").execute()
-        _invalidate_access(uid)
-        return True
-    except Exception as exc:
-        print(f"PUBLIC USER UPSERT ERROR: {exc}",flush=True)
-        return False
-
-def has_access(uid):
-    uid=int(uid or 0)
-    if is_admin(uid):return True
-    now=time.time()
-    with CACHE_LOCK:
-        cached=ACCESS_CACHE.get(uid)
-        if cached and now-cached[0] < ACCESS_CACHE_TTL:
-            allowed=bool(cached[1])
-            expiry_ts=cached[2] if len(cached)>2 else None
-            # An active user's cached decision must never outlive its explicit
-            # expiry. Block/unblock operations still invalidate the cache
-            # immediately; this check covers time-based expiry locally.
-            if allowed and expiry_ts is not None and now >= expiry_ts:
-                ACCESS_CACHE.pop(uid,None)
-            else:
-                return allowed
-
-    row=_user_row(uid)
-    allowed=_effective_user_active(row)
-    expiry_ts=None
-    if row:
-        expiry=_expiry_dt(row.get("expires_at"))
-        if expiry:
-            expiry_ts=expiry.timestamp()
-    with CACHE_LOCK:
-        ACCESS_CACHE[uid]=(time.time(),allowed,expiry_ts)
-    return allowed
-
-
-def _invalidate_access(uid):
-    with CACHE_LOCK:
-        ACCESS_CACHE.pop(int(uid), None)
 
 
 def _telegram_user(msg):
@@ -2248,101 +2094,6 @@ def touch_user(uid, user_info=None):
 def log_activity(uid, action, details=None, actor_uid=None):
     # Activity history is intentionally disabled; notifications are sent directly and are not persisted.
     return None
-
-
-def _user_stats(uid):
-    stats = {"drafts": 0, "activity": 0}
-    if not supabase:
-        return stats
-    try:
-        d = supabase.table(DRAFT_TABLE).select("id", count="exact").eq("admin_id", int(uid)).execute()
-        stats["drafts"] = int(d.count or 0)
-    except Exception:
-        pass
-    return stats
-
-
-def _parse_access_duration(value):
-    raw=str(value or "").strip().upper()
-    if not re.fullmatch(r"\d{1,6}D",raw):
-        return None,"Invalid duration. Send it like 0D, 1D, 2D, 3D..."
-    return int(raw[:-1]),None
-
-
-def _format_user_datetime(value):
-    dt=_expiry_dt(value)
-    if not dt:return "No Limit" if value is None else "—"
-    return dt.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%H-%M ~ %d/%b/%Y").upper()
-
-
-def add_user_access(actor_uid,value,duration):
-    raw=str(value or "").strip()
-    if not re.fullmatch(r"\d{1,20}",raw):return False,"Send only the numeric Telegram User ID."
-    uid=int(raw)
-    if uid<=0:return False,"Invalid Telegram User ID."
-    days,err=_parse_access_duration(duration)
-    if err:return False,err
-    if is_admin(uid):return False,"That account is already a Root Admin."
-    try:
-        existing=_user_row(uid) or {}
-        now=datetime.now(timezone.utc)
-        expiry=None if days==0 else now+__import__("datetime").timedelta(days=days)
-        info={"telegram_id":uid,"username":existing.get("username"),"first_name":existing.get("first_name"),"last_name":existing.get("last_name"),"expires_at":expiry.isoformat() if expiry else None}
-        payload={"telegram_id":uid,"username":existing.get("username"),"first_name":existing.get("first_name"),"last_name":existing.get("last_name"),"is_root_admin":False,"active":True,"added_by":int(actor_uid),"added_at":existing.get("added_at") or now.isoformat(),"expires_at":info["expires_at"],"updated_at":now.isoformat()}
-        supabase.table("bot_users").upsert(payload,on_conflict="telegram_id").execute()
-        _invalidate_access(uid)
-        with CACHE_LOCK:TOUCH_CACHE.pop(uid,None)
-        log_activity(uid,"access_added",{"added_by":int(actor_uid),"days":days,"expires_at":info["expires_at"]},actor_uid)
-        return True,info
-    except Exception as exc:
-        print(f"ADD USER ERROR: {exc}",flush=True)
-        return False,"User could not be added. Check MongoDB configuration."
-
-
-def update_user_access(actor_uid,uid,duration,mode="unblock"):
-    uid=int(uid)
-    days,err=_parse_access_duration(duration)
-    if err:return False,err
-    if is_admin(uid):return False,"Root Admin access cannot be changed here."
-    row=_user_row(uid)
-    if not row:return False,"User not found."
-    try:
-        now=datetime.now(timezone.utc)
-        current=_expiry_dt(row.get("expires_at"))
-        if mode=="extend" and days>0 and current and current>now:
-            expiry=current+__import__("datetime").timedelta(days=days)
-        elif days==0:
-            expiry=None
-        else:
-            expiry=now+__import__("datetime").timedelta(days=days)
-        supabase.table("bot_users").update({"active":True,"expires_at":expiry.isoformat() if expiry else None,"updated_at":now.isoformat()}).eq("telegram_id",uid).eq("is_root_admin",False).execute()
-        _invalidate_access(uid)
-        log_activity(uid,"user_"+mode,{"actor":int(actor_uid),"days":days,"expires_at":expiry.isoformat() if expiry else None},actor_uid)
-        return True,expiry.isoformat() if expiry else None
-    except Exception as exc:
-        print(f"UPDATE USER ACCESS ERROR: {exc}",flush=True)
-        return False,"User access could not be updated."
-
-
-def block_user_access(actor_uid,uid):
-    uid=int(uid)
-    if is_admin(uid):return False,"Root Admin cannot be blocked."
-    try:
-        row=_user_row(uid)
-        if not row:return False,"User not found."
-        update = {"active": False, "updated_at": datetime.now(timezone.utc).isoformat()}
-        # Public Mode users are tagged with added_by=0. Preserve a manual block
-        # across future Public Mode toggles by recording the blocking admin.
-        if int(row.get("added_by") or 0) == 0:
-            update["added_by"] = int(actor_uid)
-        supabase.table("bot_users").update(update).eq("telegram_id",uid).eq("is_root_admin",False).execute()
-        _invalidate_access(uid)
-        with CACHE_LOCK:TOUCH_CACHE.pop(uid,None)
-        log_activity(uid,"user_blocked",{"actor":int(actor_uid)},actor_uid)
-        return True,None
-    except Exception as exc:
-        print(f"BLOCK USER ERROR: {exc}",flush=True)
-        return False,"User could not be blocked."
 
 
 def _dismiss_native_reply_keyboard(chat_id):
@@ -2440,25 +2191,6 @@ def _send_user_details(chat_id, payload, source=""):
         lines.append(f"Bot: {'Yes' if payload.get('is_bot') else 'No'}")
     send(chat_id, "\n".join(lines))
 
-def remove_user_access(actor_uid, uid):
-    uid = int(uid)
-    if is_admin(uid):
-        return False, "Root Admin cannot be removed from Users."
-    try:
-        # Drafts are shared across bot instances; removing access in one bot
-        # must never delete shared drafts used by the other bot.
-        supabase.table("bot_users").delete().eq("telegram_id", uid).eq("is_root_admin", False).execute()
-        _invalidate_access(uid)
-        with CACHE_LOCK:
-            TOUCH_CACHE.pop(uid, None)
-        _clear_session(uid)
-        _forget_panel(uid)
-        return True, None
-    except Exception as exc:
-        print(f"REMOVE USER ERROR: {exc}", flush=True)
-        return False, "Permanent deletion failed."
-
-
 def nonuser_settings(uid, mid=None):
     current, entities = _nonuser_message_payload()
     text = _page_text("nonuser_message", **{"Current Message": _render_custom_entities_for_ui(current, entities)})
@@ -2467,52 +2199,6 @@ def nonuser_settings(uid, mid=None):
     if mid:
         return edit(uid, mid, text, rows)
     return command_panel_send(uid, uid, text, rows)
-
-
-def users_menu(chat_id,mid=None):
-    public=_public_mode()
-    state="ON" if public else "OFF"
-    rows=[[btn("Add User","users_add")],[btn("Active Users","users_active")],[btn("Blocked Users","users_blocked")],[btn(f"Public • {state}","public_toggle")],[btn("Back","root")]]
-    text=_page_text("users_menu")
-    return edit(chat_id,mid,text,rows) if mid else command_panel_send(chat_id,chat_id,text,rows)
-
-def users_add_menu(chat_id,mid=None):
-    rows=[[btn("Add by Telegram ID","users_add_id")],[btn("Back","users")]]
-    text=_page_text("users_add_menu")
-    return edit(chat_id,mid,text,rows) if mid else panel_send(_panel_uid_for_chat(chat_id) or 0,chat_id,text,rows)
-
-def _sync_expired_users():
-    if not supabase:
-        return
-    try:
-        now = datetime.now(timezone.utc).isoformat()
-        supabase.table("bot_users").update({"active": False, "updated_at": now}).eq("is_root_admin", False).eq("active", True).not_.is_("expires_at", "null").lte("expires_at", now).execute()
-    except Exception as exc:
-        print(f"EXPIRED USERS SYNC ERROR: {exc}", flush=True)
-
-def users_state_menu(chat_id, mid=None, active=True):
-    if not supabase:
-        return edit(chat_id, mid, "MongoDB Atlas is not configured.", [[btn("Back", "users")]])
-    _sync_expired_users()
-    try:
-        rows = supabase.table("bot_users").select("telegram_id,username,first_name,last_name,active,expires_at").eq("is_root_admin", False).eq("active", bool(active)).order("added_at", desc=True).limit(100).execute().data or []
-    except Exception as exc:
-        print(f"USER STATE LIST ERROR: {exc}", flush=True)
-        rows = []
-    title = "ACTIVE USERS" if active else "BLOCKED USERS"
-    lines = [title, "", f"Users: {len(rows)}", "Select a user to review their access and saved drafts."]
-    buttons = []
-    for user in rows:
-        uid = int(user.get("telegram_id") or 0)
-        name = " ".join(x for x in [user.get("first_name"), user.get("last_name")] if x).strip()
-        username = f"@{user.get('username')}" if user.get("username") else ""
-        label = name or username or str(uid)
-        buttons.append([{"text": label[:42], "_user_button_text": True, "callback_data": f"user_open:{uid}"}])
-    if not rows:
-        lines.append("\nNo users in this state.")
-    buttons.append([btn("Back", "users")])
-    return edit(chat_id, mid, "\n".join(lines), buttons) if mid else panel_send(_panel_uid_for_chat(chat_id) or 0,chat_id,"\n".join(lines),buttons)
-
 
 
 def _nonuser_message_payload():
@@ -2546,110 +2232,6 @@ def _send_nonuser_message(chat_id):
     return tg("sendMessage",payload)
 
 
-
-def users_list_menu(chat_id,mid=None):
-    if not supabase:return edit(chat_id,mid,"MongoDB is not configured.",[[btn("Back","users")]])
-    try: rows=supabase.table("bot_users").select("telegram_id,username,first_name,last_name,active,is_root_admin").eq("is_root_admin",False).order("added_at",desc=True).limit(50).execute().data or []
-    except Exception as exc: print(f"USER LIST ERROR: {exc}",flush=True); rows=[]
-    buttons=[]
-    for u in rows:
-        name=" ".join(x for x in [u.get("first_name"),u.get("last_name")] if x) or ("@"+u["username"] if u.get("username") else str(u["telegram_id"]))
-        buttons.append([btn(f"{name[:34]}",f"user_open:{int(u['telegram_id'])}",emoji_key=("5427009714745517609" if u.get("active") else "5465665476971471368"))])
-    buttons.append([btn("Back","users")])
-    text=_page_text("users_list",**{"User Count":len(rows)})
-    if not rows:text+="\n\nNo users added yet."
-    return edit(chat_id,mid,text,buttons)
-
-def _source_name_for_user(row):
-    source_id=int(row.get("added_by") or 0)
-    if source_id==0:
-        return "Public"
-    try:
-        data=tg("getChat",{"chat_id":source_id})
-        chat=data.get("result") or {}
-        name=" ".join(x for x in [chat.get("first_name"),chat.get("last_name")] if x).strip()
-        if name:
-            return name
-        if chat.get("username"):
-            return "@"+str(chat["username"])
-    except Exception as exc:
-        print(f"USER SOURCE LOOKUP ERROR: {exc}",flush=True)
-    return str(source_id)
-
-def user_details_menu(chat_id,mid,uid):
-    row=_user_row(uid)
-    if not row or row.get("is_root_admin"): return users_list_menu(chat_id,mid)
-    # If old records are missing Telegram profile data, fetch the current
-    # profile before rendering this page so the details appear immediately.
-    if not row.get("username") or not row.get("first_name"):
-        try:
-            fresh=tg("getChat", {"chat_id": int(uid)})
-            chat=fresh.get("result") or {}
-            update={}
-            if chat.get("username"):
-                update["username"]=str(chat["username"])
-            if chat.get("first_name"):
-                update["first_name"]=str(chat["first_name"])
-            if chat.get("last_name") is not None:
-                update["last_name"]=str(chat.get("last_name") or "") or None
-            if update:
-                update["updated_at"]=datetime.now(timezone.utc).isoformat()
-                supabase.table("bot_users").update(update).eq("telegram_id",int(uid)).execute()
-                row=_user_row(uid) or row
-        except Exception as exc:
-            print(f"USER DETAIL REFRESH ERROR uid={uid}: {exc}", flush=True)
-    stats=_user_stats(uid)
-    name=" ".join(x for x in [row.get("first_name"),row.get("last_name")] if x) or "Unknown"
-    active=bool(row.get("active"))
-    status="ACTIVE" if active else "BLOCKED"
-    added=_format_user_datetime(row.get("added_at"))
-    source=_source_name_for_user(row)
-    expiry=_format_user_datetime(row.get("expires_at"))
-    text=_page_text("user_details",**{"Name":name,"Username":"@"+str(row["username"]) if row.get("username") else "—","Telegram ID":row["telegram_id"],"Added":added,"Source":source,"Expiry":expiry})
-    rows=[[btn("Drafts",f"user_drafts:{uid}")]]
-    if active: rows.append([btn("Block",f"user_block_confirm:{uid}",style="danger")])
-    else: rows.append([btn("Unblock",f"user_unblock:{uid}")])
-    rows.append([btn("Permanently Remove",f"user_remove_confirm:{uid}",style="danger")])
-    rows.append([btn("Back","users")])
-    return edit(chat_id,mid,text,rows)
-
-def user_activity_menu(chat_id,mid,uid):
-    if not _user_row(uid):return users_list_menu(chat_id,mid)
-    return edit(chat_id,mid,"Activity history is disabled. Notifications are sent when needed and are not stored as an activity log.",[[btn("Back",f"user_open:{uid}")]])
-
-def user_drafts_menu(chat_id,mid,uid):
-    if not _user_row(uid):return users_list_menu(chat_id,mid)
-    try:rows=supabase.table(DRAFT_TABLE).select("id,data,created_at,updated_at").eq("admin_id",int(uid)).order("updated_at",desc=True).limit(30).execute().data or []
-    except Exception as exc:print(f"USER DRAFT LIST ERROR: {exc}",flush=True);rows=[]
-    lines=[_page_text("user_drafts",**{"Draft Count":len(rows)}),""]
-    for r in rows:
-        d=r.get("data") or {}
-        lines.append(f"• {_code(r.get('updated_at') or r.get('created_at') or '—')} — {_code(str(d.get('name') or 'Unnamed Post')[:80])} — {_code(r.get('id'))}")
-    if not rows:lines.append("No drafts.")
-    return edit(chat_id,mid,"\n".join(lines)[:3900],[[btn("Back",f"user_open:{uid}")]])
-
-def _duration_prompt(chat_id, mid, target_uid, mode, back):
-    """Prompt an admin for the access duration used by unblock/extend flows."""
-    uid = _panel_uid_for_chat(chat_id) or int(chat_id)
-    mode = str(mode or "").lower()
-    if mode not in {"unblock", "extend"}:
-        return edit(chat_id, mid, "Invalid access action.", [[btn("Back", "users")]])
-    label = "Unblock user" if mode == "unblock" else "Extend access"
-    _prompt(uid, "users", mode, mid=mid, target_uid=int(target_uid), back=str(back or "users"))
-    return edit(
-        chat_id, mid,
-        _page_text("duration_prompt", **{"Label": label}),
-        [[btn("Back", str(back or "users"))]],
-    )
-
-
-def user_remove_confirm(chat_id,mid,uid):
-    row=_user_row(uid)
-    if not row or row.get("is_root_admin"):return users_list_menu(chat_id,mid)
-    name=" ".join(x for x in [row.get("first_name"),row.get("last_name")] if x) or str(uid)
-    text=_page_text("user_remove_confirm",**{"Name":name,"Telegram ID":uid})
-    rows=[[btn("YES, PERMANENTLY REMOVE",f"user_remove:{uid}")],[btn("Cancel",f"user_open:{uid}")]]
-    return edit(chat_id,mid,text,rows)
 
 # Complete mathematical-alphabet tables used by the 25-style font engine.
 def _math_table(upper, lower):
@@ -5202,41 +4784,8 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         ])
         return True
 
-    if (s.get("flow") == "users" and owner_settings._GRANTS.get(uid) != "/access_settings" or
-            s.get("flow") == "admin" and step == "nonuser" and owner_settings._GRANTS.get(uid) != "/nonuser_message_settings"):
+    if (s.get("flow") == "admin" and step == "nonuser" and owner_settings._GRANTS.get(uid) != "/nonuser_message_settings"):
         _clear_session(uid)
-        return True
-
-    if s.get("flow") == "users" and step == "add":
-        if not is_admin(uid):
-            _clear_session(uid); return True
-        if not re.fullmatch(r"\d{1,20}",text.strip()):
-            send(chat_id,"Send the numeric Telegram User ID."); return True
-        _prompt(uid,"users","add_duration",mid=s.get("panel_mid"),target_uid=int(text.strip()))
-        edit(chat_id,int(s.get("panel_mid") or 0),"ADD USER\n\nSend a duration such as 7D, or 0D for unlimited access.",[[btn("Back","users_add")]])
-        return True
-
-    if s.get("flow") == "users" and step == "add_duration":
-        if not is_admin(uid):
-            _clear_session(uid); return True
-        ok,result=add_user_access(uid,int(s.get("target_uid") or 0),text.strip())
-        _clear_session(uid)
-        if ok:
-            info=result
-            username="@"+str(info["username"]) if info.get("username") else "—"
-            send(chat_id,'✨ USER ADDED\n\nUsername  <code>'+_html_escape(username)+'</code>\nUser ID   <code>'+_html_escape(info["telegram_id"])+'</code>\nExpiry    <code>'+_html_escape(_format_user_datetime(info.get("expires_at"))) + '</code>')
-        else:
-            panel_send(uid,chat_id,str(result),[[btn("Try Again","users_add")],[btn("Back","users")]])
-        return True
-
-    if s.get("flow") == "users" and step in {"unblock","extend"}:
-        if not is_admin(uid):
-            _clear_session(uid); return True
-        target=int(s.get("target_uid") or 0)
-        ok,result=update_user_access(uid,target,text.strip(),step)
-        _clear_session(uid)
-        if ok:user_details_menu(chat_id,int(s.get("panel_mid") or 0),target)
-        else:panel_send(uid,chat_id,str(result),[[btn("Back",str(s.get("back") or "users"))]])
         return True
 
 
@@ -6075,6 +5624,8 @@ def _handle_buttons_mode_toggle(uid,chat_id,message_id,data):
 
 
 def callback(cq):
+    if not is_admin((cq.get("from") or {}).get("id")):
+        return
     message = cq.get("message") or {}
     uid = int((cq.get("from") or {}).get("id") or 0)
     chat = message.get("chat") or {}
@@ -6145,6 +5696,8 @@ def callback(cq):
 
 
 def _callback_impl(cq):
+    if not is_admin((cq.get("from") or {}).get("id")):
+        return
     uid = int((cq.get("from") or {}).get("id") or 0)
     message = cq.get("message") or {}
     cid = int((message.get("chat") or {}).get("id") or 0)
@@ -6168,23 +5721,10 @@ def _callback_impl(cq):
             traceback.print_exc()
             answer(cq.get("id"), "Could not process this action.", True)
             return
-    if data == "nonuser_message" or data == "public_toggle" or data == "users" or data.startswith(("users_", "user_")):
-        expected = "/nonuser_message_settings" if data == "nonuser_message" else "/access_settings"
-        if not is_admin(uid) or cid != uid or owner_settings._GRANTS.get(uid) != expected:
-            return
-    if data.startswith(("scan:", "addadmin_")):
-        expected = "/add_admin" if data.startswith("addadmin_") else "/replace_links"
-        if not is_admin(uid) or cid != uid or owner_settings._GRANTS.get(uid) != expected:
-            return
-    if _addadmin_feature and data.startswith("addadmin_"):
-        try:
-            if _feature_panel_call(_addadmin_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS, answer):
-                return
-        except Exception as addadmin_callback_exc:
-            print(f"ADDADMIN CALLBACK ERROR uid={uid}: {addadmin_callback_exc}", flush=True)
-            traceback.print_exc()
-            answer(cq.get("id"), "Could not process this confirmation.", True)
-            return
+    if data == "nonuser_message" and owner_settings._GRANTS.get(uid) != "/nonuser_message_settings":
+        return
+    if data.startswith("scan:") and owner_settings._GRANTS.get(uid) != "/replace_links":
+        return
     if _session(uid).get("flow") == "details":
         _finish_details_workflow(uid, cid)
     if _fake_feature:
@@ -6236,15 +5776,6 @@ def _callback_impl(cq):
             print(f"ANIME CALLBACK ERROR uid={uid}: {exc}", flush=True)
             traceback.print_exc()
     # Feature confirmations are handled before the general panel/access flow.
-    if not has_access(uid):
-        # Non-user notices belong in private chat only, never in groups/channels.
-        callback_message = cq.get("message") or {}
-        if uid and str((callback_message.get("chat") or {}).get("type") or "") == "private":
-            _send_nonuser_message(uid)
-        return
-    if not is_admin(uid):
-        touch_user(uid)
-        log_activity(uid, "callback", {"action": data.split(":",1)[0]})
     if data == "settings":
         _builder_preview_clear(uid)
         settings_menu(uid, cid, mid)
@@ -6296,87 +5827,6 @@ def _callback_impl(cq):
         if not is_admin(uid):
             return
         return nonuser_settings(uid, mid)
-    if data == "users":
-        if not is_admin(uid):
-            answer(cq.get("id"), "Not authorized.", True); return
-        users_menu(cid, mid); return
-    if data == "public_toggle":
-        if not is_admin(uid):
-            answer(cq.get("id"), "Not authorized.", True); return
-        enabled=not _public_mode()
-        if _save_setting("public_mode",enabled,uid) and _sync_public_mode_users(enabled):
-            users_menu(cid,mid)
-        else:
-            edit(cid,mid,"Public Mode could not be saved.",[[btn("Back","users")]])
-        return
-    if data == "users_add":
-        if not is_admin(uid):
-            answer(cq.get("id"), "Not authorized.", True); return
-        users_add_menu(cid, mid); return
-    if data == "users_add_id":
-        if not is_admin(uid):
-            answer(cq.get("id"), "Not authorized.", True); return
-        _prompt(uid, "users", "add", mid=mid)
-        edit(cid, mid, "ADD USER\n\nSend the numeric Telegram User ID.", [[btn("Back", "users_add")]])
-        return
-    if data == "users_active":
-        if not is_admin(uid): return
-        users_state_menu(cid,mid,True); return
-    if data == "users_blocked":
-        if not is_admin(uid): return
-        users_state_menu(cid,mid,False); return
-    if data == "users_list":
-        if not is_admin(uid): return
-        users_state_menu(cid,mid,True); return
-    if data.startswith("user_open:"):
-        if not is_admin(uid):
-            answer(cq.get("id"), "Not authorized.", True); return
-        user_details_menu(cid, mid, int(data.split(":",1)[1])); return
-    if data.startswith("user_block_confirm:"):
-        if not is_admin(uid): return
-        target=int(data.split(":",1)[1]); row=_user_row(target)
-        if not row or row.get("is_root_admin"): return users_list_menu(cid,mid)
-        name=" ".join(x for x in [row.get("first_name"),row.get("last_name")] if x) or str(target)
-        edit(cid,mid,f'Confirm Block\n━━━━━━━━━━━━━━━━━━\n\nBlock <code>{_html_escape(name)}</code> (<code>{target}</code>)?\n\nUser Data Will Remain Saved.',[[btn("Block",f"user_block:{target}",style="danger")],[btn("Cancel",f"user_open:{target}",style="primary")]])
-        return
-    if data.startswith("user_block:"):
-        if not is_admin(uid): return
-        target=int(data.split(":",1)[1])
-        ok,err=block_user_access(uid,target)
-        if ok:user_details_menu(cid,mid,target)
-        else:edit(cid,mid,""+str(err),[[btn("Back","users")]])
-        return
-    if data.startswith("user_unblock:"):
-        if not is_admin(uid): return
-        target=int(data.split(":",1)[1])
-        _duration_prompt(cid,mid,target,"unblock","users_blocked")
-        return
-    if data.startswith("user_extend:"):
-        if not is_admin(uid): return
-        target=int(data.split(":",1)[1])
-        _duration_prompt(cid,mid,target,"extend","user_open:"+str(target))
-        return
-    if data.startswith("user_activity:"):
-        if not is_admin(uid):            answer(cq.get("id"), "Not authorized.", True); return
-        user_activity_menu(cid, mid, int(data.split(":",1)[1])); return
-    if data.startswith("user_drafts:"):
-        if not is_admin(uid):
-            answer(cq.get("id"), "Not authorized.", True); return
-        user_drafts_menu(cid, mid, int(data.split(":",1)[1])); return
-    if data.startswith("user_remove_confirm:"):
-        if not is_admin(uid):
-            answer(cq.get("id"), "Not authorized.", True); return
-        user_remove_confirm(cid, mid, int(data.split(":",1)[1])); return
-    if data.startswith("user_remove:"):
-        if not is_admin(uid):
-            answer(cq.get("id"), "Not authorized.", True); return
-        target = int(data.split(":",1)[1])
-        ok, err = remove_user_access(uid, target)
-        if ok:
-            users_list_menu(cid, mid)
-        else:
-            edit(cid, mid, f"{err}", [[btn("Back", "users")]])
-        return
     if data == "root":
         admin_root(cid, mid, is_admin(uid)); return
     if data == "font":
@@ -7057,12 +6507,6 @@ except Exception as _auto_import_error:
     print(f"AUTO FEATURE IMPORT ERROR: {_auto_import_error}", flush=True)
 
 try:
-    from features import addadmin as _addadmin_feature
-except Exception as _addadmin_import_error:
-    _addadmin_feature = None
-    print(f"ADDADMIN FEATURE IMPORT ERROR: {_addadmin_import_error}", flush=True)
-
-try:
     from features import scan as _scan_feature
 except Exception as _scan_import_error:
     _scan_feature = None
@@ -7137,7 +6581,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
     owner_settings._GRANTS.pop(uid, None)
     replace_media.clear(uid)
     for feature in (_fake_feature, _scan_feature, _forward_feature,  _anime_feature,
-                    _change_feature, _auto_feature, _ongoing_feature, _allpromo_feature, _addadmin_feature):
+                    _change_feature, _auto_feature, _ongoing_feature, _allpromo_feature):
         if skip_auto and feature is _auto_feature:
             continue
         if feature is _auto_feature and feature:
@@ -7182,7 +6626,7 @@ def _in_workflow(uid):
     return any(uid in getattr(module, "_STATES", {}) for module in (
         replace_media, _fake_feature, _scan_feature, _forward_feature,
         _anime_feature, _change_feature, _auto_feature, _ongoing_feature,
-        _allpromo_feature, _addadmin_feature) if module)
+        _allpromo_feature) if module)
 
 
 def process_message(msg):
@@ -7190,12 +6634,19 @@ def process_message(msg):
     chat = msg.get("chat") or {}
     if not uid or chat.get("type") != "private" or uid != int(chat.get("id") or 0):
         return _process_message_impl(msg)
+    if not is_admin(uid):
+        response = _send_nonuser_message(uid)
+        notice = int(((response or {}).get("result") or {}).get("message_id") or 0)
+        if notice and response.get("ok"):
+            _track_transient(uid, msg.get("message_id"))
+            _cleanup_private_transient_messages(uid, uid, keep_ids=[notice])
+        return
     text = str(msg.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") and not _forwarded(msg) else ""
     if command == "/copy_message":
         command = "/copy_messages"
         msg = dict(msg, text=command)
-    if command in {"/admin", "/owner"} or (command and not is_admin(uid) and command != "/start"):
+    if command in {"/admin", "/owner"}:
         return
     if command and command not in OWNER_COMMANDS:
         return
@@ -7206,7 +6657,7 @@ def process_message(msg):
     try:
         TG_LOCAL.opening_feature = bool(command and command != "/done")
         TG_LOCAL.direct_page = {"/post": "POST", "/settings": "BOTSETTINGS", "/font_changer": "FONT",
-                                "/ong_settings": "ONGOINGSETTINGS", "/access_settings": "USERS"}.get(command)
+                                "/ong_settings": "ONGOINGSETTINGS"}.get(command)
         if command and not getattr(TG_LOCAL, "menu_task_mid", None):
             TG_LOCAL.pending_command = {"uid": uid, "command_mid": mid, "deferred": {mid} if mid else set(),
                                         "prompt_first": True,
@@ -7269,6 +6720,8 @@ def _process_message_impl(msg):
     started_at = time.monotonic()
     uid=int((msg.get("from") or {}).get("id") or 0)
     cid=int((msg.get("chat") or {}).get("id") or 0)
+    if not is_admin(uid) and (msg.get("chat") or {}).get("type") == "private":
+        return _send_nonuser_message(uid) if uid and uid == cid else None
     print(f"PROCESS MESSAGE START uid={uid} chat={cid}", flush=True)
 
     # Telegram pin-service notifications are noise: delete them immediately in every chat
@@ -7337,7 +6790,7 @@ def _process_message_impl(msg):
             ui = sys.modules[__name__]
             try:
                 recovering = key == "auto" and _auto_feature._load_job(uid)
-                if not recovering and key in {"auto", "add_admin", "anime"} and not owner_settings.mt_ready():
+                if not recovering and key in {"auto", "anime"} and not owner_settings.mt_ready():
                     return owner_settings.show(ui, uid, "mtproto")
                 if not recovering and owner_settings.missing(ui, key):
                     return owner_settings.show(ui, uid, key, notice="Complete setup, then reopen this feature.")
@@ -7546,22 +6999,6 @@ def _process_message_impl(msg):
                     tg("sendMessage", {"chat_id": cid, "text": "Could not start /change. The error was logged; please try again shortly."})
                 except Exception:
                     pass
-    # /add_admin owns its user and chat pickers; route shared-user/chat updates
-    # before the generic share-notification cleanup below.
-    if (_addadmin_feature and owner_settings._GRANTS.get(uid) == "/add_admin"
-            and not incoming_text.lower().startswith("/add_admin")):
-        try:
-            if _feature_panel_call(_addadmin_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
-                return
-        except Exception as exc:
-            print(f"ADDADMIN FEATURE ERROR uid={uid} chat={cid}: {exc}", flush=True)
-            traceback.print_exc()
-            if incoming_command == "/add_admin":
-                try:
-                    tg("sendMessage", {"chat_id": cid, "text": "Could not start /add_admin. The error was logged; please try again."})
-                except Exception:
-                    pass
-
     if is_private_admin_input and incoming_command == "/done":
         send(cid, "There is no active selection to finish.")
         return
@@ -7572,22 +7009,6 @@ def _process_message_impl(msg):
             tg("deleteMessage", {"chat_id": cid, "message_id": int(msg.get("message_id") or 0)})
         except Exception:
             pass
-    # Root admins must never wait on the MongoDB public-mode setting before
-    # reaching /start or other admin commands. The admin check is local and
-    # should bypass this database-backed gate entirely.
-    if not is_admin(uid) and _public_mode():
-        _ensure_public_user(uid,msg)
-    if not has_access(uid):
-        # Access-denied notices are strictly private-chat only.
-        chat_type = str((msg.get("chat") or {}).get("type") or "")
-        if chat_type == "private" and uid:
-            response = _send_nonuser_message(uid)
-            notice = int(((response or {}).get("result") or {}).get("message_id") or 0)
-            if incoming_command == "/start" and notice and response.get("ok"):
-                TG_LOCAL.pending_command = None
-                _track_transient(uid, msg.get("message_id"))
-                _cleanup_private_transient_messages(uid, uid, keep_ids=[notice])
-        return
     touch_user(uid, _telegram_user(msg))
     edit_session=_session(uid)
     if edit_session.get("flow")=="edit" and edit_session.get("step")=="source" and not str(msg.get("text") or "").strip().lower().startswith("/"):
@@ -7841,7 +7262,7 @@ def _process_message_impl(msg):
 
 def _health_response():
     # A single bot identity is exposed for basic service diagnostics.
-    return {"ok": True, "system": "Post", "bot_id": _telegram_bot_id() or None, "telegram_configured": bool(BOT_TOKEN), "admin_configured": bool(ADMIN_IDS), "database_configured": bool(supabase), "user_access_system": True, "public_mode": _public_mode()}, 200
+    return {"ok": True, "system": "Post", "bot_id": _telegram_bot_id() or None, "telegram_configured": bool(BOT_TOKEN), "admin_configured": bool(ADMIN_IDS), "database_configured": bool(supabase), "owner_only": True}, 200
 
 
 def _post_editor_auth(init_data):

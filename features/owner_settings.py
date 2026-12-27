@@ -36,7 +36,7 @@ SETTINGS = {"/" + name + "_settings": key for key, value in FEATURES.items()
 SETTINGS.update({"/ong_settings": "ongoing", "/mtproto_settings": "mtproto",
                  "/file_bots_settings": "files"})
 SETTINGS_PAGES = frozenset(SETTINGS.values())
-PROTECTED = {"/export", "/replace_links", "/add_admin", "/access_settings", "/nonuser_message_settings"}
+PROTECTED = {"/export", "/replace_links", "/nonuser_message_settings"}
 FIELDS = {
     "post_chat": ("Default channels", "Select a channel. Each new draft can override these defaults."),
     "change_chats": ("Processing chats", "Select a channel or group."),
@@ -524,13 +524,10 @@ def _run_protected(ui, uid, action):
         return
     if action == "/export":
         return ui._export_database_data(uid, uid)
-    if action in {"/access_settings", "/nonuser_message_settings"}:
-        _GRANTS[uid] = action
-        return ui.users_menu(uid) if action == "/access_settings" else ui.nonuser_settings(uid)
-    if action == "/add_admin" and not mt_ready():
-        return show(ui, uid, "mtproto")
     _GRANTS[uid] = action
-    feature = ui._scan_feature if action == "/replace_links" else ui._addadmin_feature
+    if action == "/nonuser_message_settings":
+        return ui.nonuser_settings(uid)
+    feature = ui._scan_feature
     request = {"message_id": 0, "chat": {"id": uid, "type": "private"},
                "from": {"id": uid}, "text": action}
     return ui._feature_panel_call(feature, "handle_message", request, ui.tg, ui.is_admin, ui.ADMIN_IDS)
