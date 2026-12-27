@@ -4,6 +4,7 @@ import threading
 
 from core import telegram_limits
 from features import change
+from ui.formatting import button_label, panel as format_panel, prompt as format_prompt
 
 _ITEMS = None
 RESUMABLE = {"waiting", "ready", "reporting"}
@@ -29,18 +30,20 @@ def clear(uid):
 
 
 def _edit(tg, uid, mid, text, rows=None):
-    response = telegram_limits.call(tg, "editMessageText", {
-        "chat_id": uid, "message_id": mid, "text": text[:3900],
+    payload = {
+        "chat_id": uid, "message_id": mid,
+        "text": (format_panel(text, rows=rows) if rows else format_prompt(text))[:3900],
+        "parse_mode": "HTML",
         "reply_markup": {"inline_keyboard": rows or []},
-    })
+    }
+    response = telegram_limits.call(tg, "editMessageText", payload)
     if not response.get("ok") and "message is not modified" in str(response.get("description", "")).lower():
         return {"ok": True, "result": {"message_id": mid}}
     return response
 
 
 def choices(token):
-    return [[{"text": "Use Last Destination", "callback_data": "copyq:same:" + token},
-             {"text": "Choose Another", "callback_data": "copyq:new:" + token}]]
+    return [[{"text": button_label("Another Destination"), "callback_data": "copyq:new:" + token}]]
 
 
 def destination_label(destinations):
@@ -58,10 +61,10 @@ def controls(tg, uid, state, saved):
     message_label = "message" if task["count"] == 1 else "messages"
     dest_label = "destination" if len(task["destinations"]) == 1 else "destinations"
     return _edit(tg, uid, mid,
-                 f"COPY MESSAGES · TASK {task['sequence']}\n✨ Saved {task['count']} {message_label} for "
-                 f"{len(task['destinations'])} {dest_label}.\nLast: {destination_label(task['destinations'])}\n"
-                 "Choose where to send the next task, or tap Start to deliver the saved queue.",
-                 choices(token) + [[{"text": "Start", "callback_data": "copyq:start:" + token}]])
+                 f"Copy messages · Task {task['sequence']}\nSaved {task['count']} {message_label} for "
+                 f"{len(task['destinations'])} {dest_label}.\nLast destination selected · {destination_label(task['destinations'])}.\n"
+                 "Send the next source to add another task, choose Another Destination to change it, or tap Start to deliver the queue.",
+                 choices(token) + [[{"text": button_label("Start"), "callback_data": "copyq:start:" + token}]])
 
 
 def save(tg, uid, state, last=None, done_id=None):
@@ -220,15 +223,13 @@ def _run(tg, uid, state, saved, event, send_range):
                 report, unavailable = list(task["report"]), task["unavailable"]
             elif not failed:
                 _transition(key, "ready", "reporting", report=report, unavailable=unavailable)
-            status = "Paused. Check delivery before /cancel." if failed else "✨ Complete"
+            status = "Paused. Check delivery before /cancel." if failed else "✨ Copy completed successfully."
             final = task is saved[-1] and not failed
-            rows = choices(task["_id"]) if final else None
-            if final:
-                report.extend(["", "Next task? Last: " + destination_label(task["destinations"])])
             if failed:
                 _items().update_one(key, {"$set": {"status": "review"}})
             with telegram_limits.cancellable(event):
-                edited = _edit(tg, uid, mid, "\n".join([title, status, *report]), rows)
+                text = status if final else "\n".join([title, status, *report])
+                edited = _edit(tg, uid, mid, text)
             if failed or not edited.get("ok"):
                 return
             _items().delete_one(key)
