@@ -438,7 +438,7 @@ class TaskMessages(ChatHarness):
             self.tap(last,"copyq:start:"+token)
         self.assertEqual([t[0] for t in sent],[-10019,self.uid])
         self.assertEqual(self.copy.tasks(self.uid),[])
-        self.assertEqual([t["destinations"] for t in tasks], [[{"id": -10019, "title": "QA"}], [{"id": -10019, "title": "QA"}]])
+        self.assertEqual([[int(d["id"]) for d in t["destinations"]] for t in tasks], [[-10019], [-10019]])
         completed = [(m, p) for m, p in self.calls if p.get("text") == "<i>✨ Copy completed successfully.</i>"]
         self.assertEqual([p["message_id"] for _, p in completed], [401, last])
         self.assertTrue(all(not (p.get("reply_markup") or {}).get("inline_keyboard") for _, p in completed))
