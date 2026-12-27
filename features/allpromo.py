@@ -8,6 +8,7 @@ from ui.formatting import button_label
 from core import telegram_limits
 from features import destination_picker, forward as _forward_feature
 
+_ADDED_CHATS = "ᴀᴅᴅᴇᴅ ᴄʜᴀᴛꜱ"
 _LOCK = threading.RLock()
 _STATES = {}
 _PENDING = None
@@ -335,7 +336,7 @@ def _targets(tg, uid, state):
     if state["panel_message_id"] and state["panel_message_id"] not in state.setdefault("bot_messages", []):
         state["bot_messages"].append(state["panel_message_id"])
     if not state.get("destination_keyboard_message_id"):
-        opened = destination_picker.open_keyboard(tg, uid, destination_picker.keyboard(state, controls=("ᴀᴅᴅᴇᴅ ᴄʜᴀᴛs",)))
+        opened = destination_picker.open_keyboard(tg, uid, destination_picker.keyboard(state, controls=(_ADDED_CHATS,)))
         if opened.get("ok"):
             state["destination_keyboard_message_id"] = (opened.get("result") or {}).get("message_id")
 
@@ -454,7 +455,12 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if state.get("step") == "chats":
             try:
                 destinations = state.setdefault("destinations", [])
-                if text == "ᴀᴅᴅᴇᴅ ᴄʜᴀᴛs" and not msg.get("forward_origin"):
+                if text in (_ADDED_CHATS, "ᴀᴅᴅᴇᴅ ᴄʜᴀᴛs") and not (msg.get("forward_origin") or msg.get("forward_from_chat")):
+                    if mid:
+                        try:
+                            tg("deleteMessage", {"chat_id": cid, "message_id": mid})
+                        except Exception:
+                            pass
                     from features import chats
                     rows = chats.records()
                     if not rows:

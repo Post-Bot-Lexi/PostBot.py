@@ -62,3 +62,14 @@ def test_directory_multimessage_import():
         chats.receive(ui, 7, state, {"text":chats.CHECK})
         assert db.update_one.call_count == 160
         assert sum(c.args[1] == "<i>Checking...</i>" for c in ui.send.call_args_list) == 1
+
+
+def test_allpromo_displayed_added_chats_selects_only_saved_rows():
+    from features import allpromo
+    state = {"step": "chats"}
+    msg = {"from": {"id": 42}, "chat": {"id": 42, "type": "private"}, "text": "ᴀᴅᴅᴇᴅ ᴄʜᴀᴛꜱ"}
+    with patch.dict(allpromo._STATES, {42: state}), patch.object(chats, "records", return_value=[{"_id": -123, "name": "demo"}]), patch.object(allpromo, "_targets") as panel:
+        assert allpromo.handle_message(msg, Mock(), lambda uid: True, [42])
+        panel.assert_called_once()
+        assert state["destinations"] == [-123]
+        assert state["step"] == "chats"
