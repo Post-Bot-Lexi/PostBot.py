@@ -273,7 +273,12 @@ class SettingsUI(ChatHarness):
 
     def press(self, action):
         state = self.state()
-        data = next(d for d, a in state["actions"].items() if a == action)
+        if action == "group":
+            action += ":" + state["group"]
+        if action == "field":
+            action += ":" + state["key"]
+        self.assertIn(action, state["controls"])
+        data = "as:" + action
         self.tap(state["mid"], data)
         return data
 
@@ -285,16 +290,16 @@ class SettingsUI(ChatHarness):
     def test_navigation_all_fields_stale_callback_and_cleanup(self):
         self.message(10, text="/auto_settings")
         self.assertEqual(self.state()["mid"], 401)
-        self.assertNotIn("parent", self.state()["actions"].values())
+        self.assertNotIn("settings", self.state()["controls"])
         self.assertEqual(self.calls[0][0], "sendMessage")
         self.assertTrue(
             any(10 in p.get("message_ids", []) for m, p in self.calls if m == "deleteMessages")
         )
         for group, keys in ui.GROUPS.items():
             old = self.press("group:" + group)
-            stale = self.state()["actions"].copy()
+            stale = self.state()["controls"].copy()
             self.tap(401, old)
-            self.assertEqual(stale, self.state()["actions"])
+            self.assertEqual(stale, self.state()["controls"])
             for key in keys:
                 self.press("field:" + key)
                 self.assertEqual(self.state()["key"], key)
@@ -309,7 +314,7 @@ class SettingsUI(ChatHarness):
         total = len(self.calls)
         # Telegram can deliver this old callback after the session has been cleared.
         state = self.state()
-        reset = next(k for k, action in state["actions"].items() if action == "reset")
+        reset = "as:reset"
         with patch.object(bot, "ADMIN_IDS", set()):
             self.message(500, text="2")
             self.tap(state["mid"], reset)
@@ -317,11 +322,32 @@ class SettingsUI(ChatHarness):
         self.assertEqual(len(self.calls), total)
         self.assertEqual(cfg.load(auto._SETTINGS)["revision"], 0)
 
+    def test_editor_buttons_survive_restart_and_reject_stale_controls(self):
+        self.open_field("Processing", "scan_workers")
+        mid = self.state()["mid"]
+        for data in ("as:group:Processing", "as:field:scan_workers", "as:input:edit"):
+            bot.SESSIONS.clear()
+            bot.ACTIVE_PANELS.clear()
+            bot.ACTIVE_CHAT_PANELS.clear()
+            self.tap(mid, data)
+            self.assertEqual(self.state()["mid"], mid)
+        self.assertEqual(self.state()["waiting"], "edit")
+        self.message(508, text="2")
+        self.assertEqual(self.state()["screen"], "review")
+        bot.SESSIONS.clear()
+        bot.ACTIVE_PANELS.clear()
+        bot.ACTIVE_CHAT_PANELS.clear()
+        self.tap(mid, "as:save")
+        self.assertEqual(cfg.load(auto._SETTINGS)["settings"]["scan_workers"], 2)
+        self.tap(mid, "as:save")
+        self.assertEqual(cfg.load(auto._SETTINGS)["revision"], 1)
+        self.assertEqual(self.state()["screen"], "root")
+
     def test_parent_menu_back(self):
         self.message(10, text="/settings")
         self.tap(401, "as:open", text="BOT SETTINGS")
-        self.assertTrue(self.state()["parent"])
-        self.press("parent")
+        self.assertEqual(self.state()["entry"], "settings")
+        self.press("settings")
         self.assertNotIn("flow", self.state())
         self.assertEqual(self.last, 401)
         self.assertIn("Sᴇᴛᴛɪɴɢs", self.calls[-1][1]["text"])
@@ -382,7 +408,7 @@ class SettingsUI(ChatHarness):
         self.assertEqual(self.state()["draft"]["delivery"], [-1004321])
         self.assertNotIn(self.uid, bot.PICKER_ANCHORS)
         self.assertEqual(self.state()["mid"], 401)
-        self.press("discard")
+        self.press("field")
         self.assertEqual(cfg.load(auto._SETTINGS)["settings"]["delivery"], [-100777])
 
     def test_repeat_auto_restarts_only_unfinished_input(self):
@@ -492,7 +518,7 @@ class SettingsUI(ChatHarness):
         self.press("preview")
         self.assertEqual(self.calls[-1][1]["photo"], "largest")
         self.assertEqual(self.calls[-1][1]["chat_id"], self.uid)
-        self.press("discard")
+        self.press("field")
         self.assertIsNone(cfg.load(auto._SETTINGS)["settings"]["video_cover"])
         self.press("group")
         self.press("root")

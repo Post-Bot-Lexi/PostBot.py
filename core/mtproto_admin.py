@@ -7,6 +7,7 @@ The StringSession is a sensitive account credential and is never logged.
 """
 import asyncio
 import inspect
+import re
 import os
 import threading
 
@@ -83,21 +84,7 @@ async def _get_client():
 
 async def _promote(chat_id, target_names, bot_names, user_refs):
     from telethon import functions, types
-    from telethon.errors import UserNotParticipantError, FloodWaitError
-
-    async def _telegram_call(operation, label):
-        # Never skip a target on Telegram FloodWait: wait the exact server-
-        # supplied duration, then retry the same operation until it succeeds
-        # or a non-flood error is returned.
-        while True:
-            try:
-                return await operation()
-            except FloodWaitError as exc:
-                delay = max(1, int(getattr(exc, "seconds", 1) or 1))
-                print("ADDADMIN FLOOD_WAIT chat_id={} target={} wait_seconds={}".format(
-                    chat_id, label, delay), flush=True)
-                await asyncio.sleep(delay)
-
+    from telethon.errors import UserNotParticipantError
 
     client = await _get_client()
     chat = await client.get_entity(int(chat_id))
@@ -106,7 +93,7 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
 
     me = await client.get_me()
     try:
-        actor_result = await _telegram_call(lambda: client(functions.channels.GetParticipantRequest(channel=chat, participant=me)), "admin-check")
+        actor_result = await client(functions.channels.GetParticipantRequest(channel=chat, participant=me))
         actor = actor_result.participant
     except Exception as exc:
         return ["MTProto account could not be verified as an administrator: {}".format(str(exc)[:180])]
@@ -134,7 +121,7 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
         target_name = str(target_name).strip().lstrip("@")
         target_label = "@" + target_name
         try:
-            if not __import__("re").fullmatch(r"[A-Za-z0-9_]{5,32}", target_name):
+            if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", target_name):
                 results.append("{}: invalid username.".format(target_label))
                 continue
             target = await client.get_entity("@" + target_name)
@@ -142,7 +129,7 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
             rank = ""
             target_rights = dict(granted)
             try:
-                participant_result = await _telegram_call(lambda: client(functions.channels.GetParticipantRequest(channel=chat, participant=target)), target_label)
+                participant_result = await client(functions.channels.GetParticipantRequest(channel=chat, participant=target))
                 participant = participant_result.participant
                 if isinstance(participant, types.ChannelParticipantCreator):
                     results.append("{}: owner cannot be promoted.".format(target_label))
@@ -164,15 +151,15 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
                         results.append("{}: not a member; MTProto account lacks Invite Users.".format(target_label))
                         continue
                     try:
-                        await _telegram_call(lambda: client(functions.channels.InviteToChannelRequest(channel=chat, users=[target])), target_label + " invite")
+                        await client(functions.channels.InviteToChannelRequest(channel=chat, users=[target]))
                     except Exception as invite_exc:
                         results.append("{}: invite failed — {}.".format(target_label, str(invite_exc)[:180]))
                         continue
             rights = types.ChatAdminRights(**target_rights)
-            await _telegram_call(lambda: client(functions.channels.EditAdminRequest(
-                channel=chat, user_id=target, admin_rights=rights, rank=rank)), target_label + " promote")
-            verified = await _telegram_call(lambda: client(functions.channels.GetParticipantRequest(
-                channel=chat, participant=target)), target_label + " verify")
+            await client(functions.channels.EditAdminRequest(
+                channel=chat, user_id=target, admin_rights=rights, rank=rank))
+            verified = await client(functions.channels.GetParticipantRequest(
+                channel=chat, participant=target))
             actual = getattr(verified.participant, "admin_rights", None)
             missing = sorted(name for name in target_rights if not getattr(actual, name, False))
             if missing or (rank and rank != getattr(verified.participant, "rank", None)):
@@ -185,11 +172,30 @@ async def _promote(chat_id, target_names, bot_names, user_refs):
     return results
 
 
-def promote_accounts(chat_id, target_names, bot_names=None, user_refs=None):
-    """Synchronously bridge Flask's worker thread to the persistent MTProto loop."""
+class PromotionCancel(threading.Event):
+    """Cancel the actual asyncio task, including a suspended FloodWait."""
+    future = None
+
+    def set(self):
+        super().set()
+        if self.future is not None:
+            self.future.cancel()
+
+    def attach(self, future):
+        self.future = future
+        if self.is_set():
+            future.cancel()
+
+
+def promote_accounts(chat_id, target_names, bot_names=None, user_refs=None, cancel_event=None):
+    """Called on the promotion worker, never on the webhook thread."""
+    if cancel_event is not None and cancel_event.is_set():
+        return []
     loop = _ensure_loop()
     future = asyncio.run_coroutine_threadsafe(
         _promote(int(chat_id), list(target_names or []), set(bot_names or []), user_refs or {}),
         loop,
     )
+    if cancel_event is not None:
+        cancel_event.attach(future)
     return future.result()

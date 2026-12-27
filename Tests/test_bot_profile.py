@@ -19,7 +19,7 @@ class BotProfileTests(unittest.TestCase):
         profile = {"id": 12, "is_bot": True, "first_name": "Lexi & <Mix> ✨",
                    "last_name": "Bot", "username": "LexiMixBot"}
         response = {"ok": True, "result": profile}
-        heading = ('<u><b>Mᴀɴᴀɢᴇ ʙᴏᴛ</b></u>\n\n<i>✰ ɴᴀᴍᴇ: <a href="https://t.me/LexiMixBot">'
+        heading = ('<u><b>Mᴀɴᴀɢᴇ ʙᴏᴛ</b></u>\n\n<i>Name: <a href="https://t.me/LexiMixBot">'
                    'Lexi &amp; &lt;Mix&gt; ✨ Bot</a></i>')
         calls = []
 
@@ -59,11 +59,11 @@ class BotProfileTests(unittest.TestCase):
             for _, payload in calls[-2:]:
                 self.assertEqual(payload["link_preview_options"], {"is_disabled": True})
             self.assertEqual(bot._page_text("user_root"), text)
-            self.assertTrue(text.endswith("<i>Start Using Bot Features Using the Buttons Below.</i>"))
+            self.assertTrue(text.endswith("<i>Choose a feature to build, edit or publish a Telegram post.</i>"))
             bot.settings_menu(uid, uid, mid=77)
             settings = calls[-1][1]
             self.assertEqual(settings["text"], heading.replace("Mᴀɴᴀɢᴇ ʙᴏᴛ", "Sᴇᴛᴛɪɴɢs") +
-                             "\n\n<i>Configure Bot Settings Using the Buttons Below.</i>")
+                             "\n\n<i>Select a feature to review its defaults and delivery settings.</i>")
             self.assertTrue(settings["link_preview_options"]["is_disabled"])
             self.assertEqual(bot._page_key(settings["text"]), "BOTSETTINGS")
             response = {"ok": False, "description": "unavailable"}

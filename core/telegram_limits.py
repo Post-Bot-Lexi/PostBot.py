@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 log = logging.getLogger(__name__)
+_event = ContextVar("telegram_cancel_event", default=None)
 _guard = ContextVar("telegram_guard", default=None)
 _checkpoint = ContextVar("telegram_checkpoint", default=None)
 
@@ -38,8 +39,24 @@ def cancellable(event):
         if event is not None and event.is_set():
             raise OperationCancelled()
 
-    with operation(check if event is not None else None):
+    if event is None or event is _event.get():
         yield
+        return
+    parent = _guard.get()
+    token = _event.set(event)
+    def combined():
+        check()
+        if parent:
+            parent()
+    try:
+        with operation(combined):
+            yield
+    finally:
+        _event.reset(token)
+
+
+def current_event():
+    return _event.get()
 
 
 def check_pending():
@@ -67,6 +84,11 @@ def call(tg, method, payload, *, check=None, cancel_event=None):
 
 def retry(action, *, check=None, cancel_event=None):
     """Retry an identical operation only when Telegram explicitly rejected it."""
+    with cancellable(cancel_event):
+        return _retry(action, check, _event.get())
+
+
+def _retry(action, check, cancel_event):
     while True:
         check_pending()
         if check:
@@ -116,6 +138,9 @@ class Deadlines:
         with self.lock:
             return max(0, self.until.get(scope, 0) - self.clock())
 
+    def wait_event(self, event, seconds):
+        return event.wait(seconds)
+
     def wait(self, scope, check=None, *, until=0):
         while True:
             check_pending()
@@ -126,7 +151,12 @@ class Deadlines:
                 delay = max(delay, until - self.clock())
             if not delay:
                 return
-            time.sleep(min(delay, 1) if check or _guard.get() else delay)
+            event = _event.get()
+            if event is not None:
+                if self.wait_event(event, delay):
+                    raise OperationCancelled()
+            else:
+                time.sleep(min(delay, 1) if check or _guard.get() else delay)
 
     async def wait_async(self, scope):
         while True:
@@ -145,10 +175,10 @@ def configure(collection):
     gate = Deadlines(collection)
 
 
-def get(session, url, **kwargs):
+def get(session, url, *, check=None, **kwargs):
     """Keep successful file bodies streaming. Read only rejected requests."""
     while True:
-        gate.wait("bot")
+        gate.wait("bot", check)
         response = session.get(url, **kwargs)
         if getattr(response, "status_code", 0) != 429:
             return response

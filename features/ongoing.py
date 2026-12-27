@@ -4,6 +4,8 @@ from features import ongoing_format
 import html
 import re
 import threading
+from ui.formatting import button_label
+from core import telegram_limits
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -16,19 +18,6 @@ _SETTINGS_COLLECTION = None
 _SOURCE_MARKUP_LOOKUP = None
 _MAX_DESTINATIONS = 10
 _VALID_BUTTON_STYLES = {"primary", "success", "danger"}
-_SMALL_CAPS_MAP = {
-    "a": "ᴀ", "b": "ʙ", "c": "ᴄ", "d": "ᴅ", "e": "ᴇ", "f": "ғ",
-    "g": "ɢ", "h": "ʜ", "i": "ɪ", "j": "ᴊ", "k": "ᴋ", "l": "ʟ",
-    "m": "ᴍ", "n": "ɴ", "o": "ᴏ", "p": "ᴘ", "q": "ǫ", "r": "ʀ",
-    "s": "ꜱ", "t": "ᴛ", "u": "ᴜ", "v": "ᴠ", "w": "ᴡ", "x": "ˣ",
-    "y": "ʏ", "z": "ᴢ",
-}
-_SMALL_CAPS = str.maketrans({
-    **_SMALL_CAPS_MAP,
-    **{letter.upper(): small for letter, small in _SMALL_CAPS_MAP.items()},
-})
-
-
 def set_settings_collection(collection):
     """Inject the durable MongoDB collection owned by the main bot."""
     global _SETTINGS_COLLECTION
@@ -41,12 +30,6 @@ def set_source_markup_lookup(callback):
     _SOURCE_MARKUP_LOOKUP = callback if callable(callback) else None
 
 
-def _small_caps(value):
-    return re.sub(
-        r"[A-Za-z]+",
-        lambda match: match.group(0).translate(_SMALL_CAPS),
-        str(value or ""),
-    )
 
 
 def _collection():
@@ -66,8 +49,8 @@ def _clean_destinations(items):
         if not chat_id or chat_id in seen:
             continue
         seen.add(chat_id)
-        title = str(item.get("title") or item.get("name") or chat_id).strip()
-        result.append({"id": chat_id, "title": title[:160] or str(chat_id)})
+        title = str(item.get("title") or item.get("name") or "Untitled chat").strip()
+        result.append({"id": chat_id, "title": "Untitled chat" if title == str(chat_id) else title[:160] or "Untitled chat"})
         if len(result) >= _MAX_DESTINATIONS:
             break
     return result
@@ -155,15 +138,7 @@ def _save_settings(uid, settings):
 
 
 def _is_admin(uid, is_admin, admin_ids):
-    try:
-        if callable(is_admin) and is_admin(int(uid)):
-            return True
-    except Exception:
-        pass
-    try:
-        return int(uid) in set(int(value) for value in (admin_ids or set()))
-    except Exception:
-        return False
+    return int(uid) in admin_ids and is_admin(int(uid))
 
 
 def _is_private(msg):
@@ -229,24 +204,24 @@ def _render_home(tg, uid, state, settings):
     button_status = "Button: {}".format(button.get("text") or "Not configured")
     rows = [
         [{
-            "text": _small_caps("Destination"),
+            "text": button_label("Destination"),
             "callback_data": "ongoing:destination",
             "style": "primary",
         }],
         [{
-            "text": _small_caps("Button"),
+            "text": button_label("Button"),
             "callback_data": "ongoing:button",
             "style": "success",
         }],
     ]
-    rows.append([{"text": _small_caps("Caption Format"), "callback_data": "ongoing:template"}])
-    rows.append([{"text": _small_caps("Back"), "callback_data": "settings"}])
+    rows.append([{"text": button_label("Caption Format"), "callback_data": "ongoing:template"}])
+    rows.append([{"text": button_label("Back"), "callback_data": "settings"}])
     state.update({"flow": "config", "step": "home"})
     return _edit_or_send_panel(
         tg, uid, state,
         _panel_text("ONGOING SETTINGS", [destination_status, button_status,
                     "Caption Format: " + ("Configured" if settings.get("template") else "Off"),
-                    *[str(item["id"]) for item in destinations]]),
+                    *[str(item.get("title") or "Untitled chat") for item in destinations]]),
         rows,
     )
 
@@ -270,21 +245,21 @@ def _render_destinations(tg, uid, state, settings, notice=None):
         chat_id = int(item.get("id") or 0)
         title = str(item.get("title") or chat_id)
         rows.append([{
-            "text": _small_caps("Remove " + title[:28]),
+            "text": button_label("Remove") + " " + title[:28], "_user_button_text": True,
             "callback_data": "ongoing:dest:remove:{}".format(chat_id),
             "style": "danger",
         }])
     rows.append([{
-        "text": _small_caps("Add Destination"),
+        "text": button_label("Add Destination"),
         "callback_data": "ongoing:dest:add",
         "style": "success",
     }])
     rows.append([{
-        "text": _small_caps("Done"),
+        "text": button_label("Done"),
         "callback_data": "ongoing:dest:done",
         "style": "primary",
     }])
-    rows.append([{"text": _small_caps("Back"), "callback_data": "ongoing:home"}])
+    rows.append([{"text": button_label("Back"), "callback_data": "ongoing:home"}])
     state.update({"flow": "config", "step": "destinations"})
     return _edit_or_send_panel(
         tg, uid, state,
@@ -504,7 +479,7 @@ def _send_html_message(tg, uid, text):
 def _render_prompt(tg, uid, state, text):
     if state.get("flow") == "config":
         return _edit_or_send_panel(tg, uid, state, _panel_text("SET ONGOING BUTTON", [text]),
-                                   [[{"text": _small_caps("Back"), "callback_data": "ongoing:home"}]])
+                                   [[{"text": button_label("Back"), "callback_data": "ongoing:home"}]])
     return _edit_or_send_panel(tg, uid, state, "<i>{}</i>".format(html.escape(str(text or ""))), [])
 
 
@@ -566,18 +541,22 @@ def _finish_publish(tg, uid, state, link):
     successes = []
     failures = []
     remaining = []
+    uncertain = []
+    event = state["cancel_event"] = telegram_limits.current_event() or threading.Event()
     for destination in destinations:
         chat_id = int(destination.get("id") or 0)
         title = str(destination.get("title") or chat_id)
         try:
-            result = tg("copyMessage", {
+            result = telegram_limits.call(tg, "copyMessage", {
                 "chat_id": chat_id,
                 "from_chat_id": source_chat_id,
                 "message_id": source_message_id,
                 "reply_markup": copy.deepcopy(reply_markup),
                 **copy.deepcopy(state.get("rendered_caption") or {}),
-            })
-            if result.get("ok"):
+            }, cancel_event=event)
+            if result.get("uncertain") or int(result.get("error_code") or 0) >= 500:
+                uncertain.append(title)
+            elif result.get("ok"):
                 successes.append(title)
             else:
                 description = str(result.get("description") or "Telegram rejected the copy.")
@@ -589,9 +568,10 @@ def _finish_publish(tg, uid, state, link):
                     ),
                     flush=True,
                 )
+        except telegram_limits.OperationCancelled:
+            return True
         except Exception as exc:
-            remaining.append(destination)
-            failures.append((title, str(exc)[:180]))
+            uncertain.append(title)
             print(
                 "ONGOING COPY EXCEPTION uid={} source={}:{} destination={}: {}".format(
                     uid, source_chat_id, source_message_id, chat_id, exc
@@ -603,13 +583,15 @@ def _finish_publish(tg, uid, state, link):
     if failures:
         summary += "\nFailed:"
         summary += "\n" + "\n".join("{}: {}".format(name, error) for name, error in failures[:5])
+    if uncertain:
+        summary += "\nUnconfirmed delivery. Check these chats before resending: " + ", ".join(uncertain)
     if remaining:
         summary += "\nThe source post is available for retry."
-    else:
+    elif not uncertain:
         summary = "✨ " + summary
     _send_html_message(tg, uid, summary)
 
-    if successes and not remaining:
+    if (successes or uncertain) and not remaining:
         state.pop("retry_destinations", None)
         # Keep /ongoing active for the next post + link pair. Only the inputs
         # from this completed delivery are removed; the reusable prompt stays.
@@ -646,12 +628,12 @@ def _format_prompt(tg, uid, state, error=""):
         lines.append("<code>{ong_" + key + "}</code> — " + html.escape(description))
     lines.extend(["", "Send the full caption in one message to save it. Apply bold, italics or quotes to the variables as needed.",
                   "Missing values are skipped. Remove the format to use the original caption."])
-    buttons = [{"text": _small_caps("Copy " + key), "copy_text": {"text": "{ong_" + key + "}"}}
+    buttons = [{"text": button_label("Copy " + key), "copy_text": {"text": "{ong_" + key + "}"}}
                for key in ongoing_format.KEYS]
     rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
     return _edit_or_send_panel(tg, uid, state, "\n".join(lines), rows + [
-        [{"text": _small_caps("Remove format"), "callback_data": "ongoing:template:remove", "style": "danger"}],
-        [{"text": _small_caps("Back"), "callback_data": "ongoing:home"}],
+        [{"text": button_label("Remove format"), "callback_data": "ongoing:template:remove", "style": "danger"}],
+        [{"text": button_label("Back"), "callback_data": "ongoing:home"}],
     ])
 
 
@@ -791,6 +773,8 @@ def _handle_config_message(msg, tg, uid, state):
 
 
 def _cancel(tg, uid, state, msg=None):
+    if state and state.get("cancel_event"):
+        state["cancel_event"].set()
     if msg and msg.get("message_id"):
         try:
             tg("deleteMessage", {"chat_id": int(uid), "message_id": int(msg["message_id"])})
@@ -921,6 +905,8 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer=None):
             answer(cq.get("id"), "Settings storage unavailable.", True)
         return True
     state = _restore_config_state(uid)
+    if message.get("message_id"):
+        state.update(destination_prompt_id=message["message_id"], progress_message_id=message["message_id"])
     if callable(answer):
         answer(cq.get("id"), "Updated.")
 
@@ -951,9 +937,9 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer=None):
             tg, uid, state,
             _panel_text("SET ONGOING BUTTON", [
                 "Send or forward a post containing exactly one inline button.",
-                "Only its label and button colour will be saved. The previous button will be replaced.",
+                "Only its label and button color will be saved. The previous button will be replaced.",
             ]),
-            [[{"text": _small_caps("Back"), "callback_data": "ongoing:home"}]],
+            [[{"text": button_label("Back"), "callback_data": "ongoing:home"}]],
         )
         return True
     if data == "ongoing:dest:add":

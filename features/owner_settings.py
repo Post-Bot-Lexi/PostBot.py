@@ -336,7 +336,9 @@ def select_chat(ui, uid, state, msg):
     field = state["field"]
     shared = destination_picker.selection(ui.tg, uid, state, msg)
     kind = destination_picker.selected_kind(state, shared.get("request_id"))
-    if not kind or (field in ("post_chat", "links_chat") and kind != "channel"):
+    if kind == "group" and field in ("post_chat", "links_chat"):
+        raise ValueError("Select a channel.")
+    if not kind:
         raise ValueError("Select a chat with the current picker.")
     chat_id = int(shared["chat_id"])
     if field == "links_chat":
@@ -468,7 +470,7 @@ def receive(ui, uid, state, msg):
                 save(ui, field, parse(ui, field, msg))
     except ValueError as exc:
         if state.get("picker"):
-            return ui.picker_prompt(uid, mid, html.escape(str(exc)))
+            return ui.send(uid, html.escape(str(exc)))
         return _panel(ui, uid, mid, FIELDS[field][0], str(exc),
                       [[ui.btn("Back", "cfg:open:" + state["page"])]])
     if state.get("picker"):

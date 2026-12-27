@@ -96,7 +96,7 @@ def selected_kind(state, request_id):
 
 def prompt_text(notice, destinations):
     lines = [
-        "<b><u>🎯 DESTINATION SELECTION</u></b>",
+        "<b><u>DESTINATION SELECTION</u></b>",
         "",
         "<i>" + html.escape(str(notice or "Select CHANNEL or GROUP destinations, then tap CONFIRM.")) + "</i>",
     ]

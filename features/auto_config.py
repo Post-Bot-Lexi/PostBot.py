@@ -30,7 +30,7 @@ LIMITS = {
     "forward_delay_ms": (120, 3000, 120),
     "button_columns": (1, 4, 2),
 }
-ALIASES = ("episode_prefixes", "season_prefixes", "title_aliases")
+ALIASES = ("episode_prefixes", "season_prefixes")
 DESTINATIONS = ("processing", "delivery", "links_channel")
 QUALITY_DEFAULTS = (
     ("480", "SD", ["sd", "standard definition"]),
@@ -69,8 +69,6 @@ def defaults():
         "episode_heading_enabled": True,
         "caption_above": False,
         "allow_video_documents": True,
-        "require_season": False,
-        "require_title": False,
         "audio": AUDIO,
         "branding": BRANDING,
     }
@@ -250,14 +248,9 @@ def validate(cfg, *, allow_empty_destination=False, saved=None):
         string(cfg[key], 80, empty=allow_empty_destination)
         require(not re.search(r"[{}\r\n]", cfg[key]), "Use a single literal line.")
     for key in ALIASES:
-        unique_strings(cfg[key], 30, 100 if key == "title_aliases" else 24)
+        unique_strings(cfg[key], 30, 24)
         for item in cfg[key]:
-            if key == "title_aliases":
-                require(
-                    item.count("=") == 1 and all(s.strip() for s in item.split("=")), "Use alias=title."
-                )
-            else:
-                require(re.fullmatch(r"[\w -]+", item), "Use literal words, not regular expressions.")
+            require(re.fullmatch(r"[\w -]+", item), "Use literal words, not regular expressions.")
     for key in PHOTOS:
         if cfg[key] is not None:
             valid_file(cfg[key])
@@ -534,6 +527,10 @@ def button_rows(cfg, original, links):
 
 
 def clear_legacy_stickers(settings):
+    if not isinstance(settings, dict):
+        return
+    for key in ("require_title", "require_season", "title_aliases"):
+        settings.pop(key, None)
     # Version 1 stored one pack/file object per slot. Keep other settings intact.
     if isinstance(settings, dict):
         for key in STICKERS:

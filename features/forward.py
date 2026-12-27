@@ -23,7 +23,6 @@ _SOURCE_MARKUP_CACHE = {}
 _SOURCE_MARKUP_CACHE_LIMIT = 20000
 # Probe cleanup must not add another serial network round-trip to every post.
 _PROBE_DELETE_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="forward-probe-cleanup")
-_FILED_CHAT_TYPES = ("private",)
 
 def cache_source_message(msg):
     """Cache keyboards observed directly or attached to forwarded channel posts."""
@@ -61,7 +60,6 @@ def has_active_state(uid):
 
 
 _SOURCE_MARKUP_LOOKUP = None
-_SOURCE_MARKUP_RANGE_LOOKUP = None
 
 
 def set_source_markup_lookup(callback):
@@ -69,10 +67,6 @@ def set_source_markup_lookup(callback):
     _SOURCE_MARKUP_LOOKUP = callback if callable(callback) else None
 
 
-def set_source_markup_range_lookup(callback):
-    """Register an optional bulk lookup to avoid one database round-trip per post."""
-    global _SOURCE_MARKUP_RANGE_LOOKUP
-    _SOURCE_MARKUP_RANGE_LOOKUP = callback if callable(callback) else None
 
 
 def _preserve_inline_button_labels(markup):
@@ -107,23 +101,11 @@ def _cached_source_markup(chat_id, message_id):
     return None
 
 
-_BOT_ID_CACHE = 0
-_BOT_ID_CACHE_LOCK = threading.Lock()
-
-
 def _bot_admin_check(tg, chat_id, require_post=False):
     """Require bot admin rights, caching getMe to reduce picker latency."""
-    global _BOT_ID_CACHE
-    bot_id = int(_BOT_ID_CACHE or 0)
-    if not bot_id:
-        with _BOT_ID_CACHE_LOCK:
-            bot_id = int(_BOT_ID_CACHE or 0)
-            if not bot_id:
-                me = tg("getMe", {})
-                bot_id = int(((me.get("result") or {}).get("id") or 0))
-                if me.get("ok") and bot_id:
-                    _BOT_ID_CACHE = bot_id
-    if not bot_id:
+    me = tg("getMe", {})  # Served by the shared daily profile cache.
+    bot_id = int((me.get("result") or {}).get("id") or 0)
+    if not me.get("ok") or not bot_id:
         return False, "Could not verify the bot account with Telegram."
     member = tg("getChatMember", {"chat_id": int(chat_id), "user_id": bot_id})
     if not member.get("ok"):
@@ -426,13 +408,6 @@ def _inspect_source_markup(tg, probe_chat_id, source_chat_id, source_message_id,
     return None, False, last_error[:240]
 
 
-def _recover_source_markup(tg, probe_chat_id, source_chat_id, source_message_id, cache_chat_id=None, cache_message_id=None):
-    """Backward-compatible single-attempt keyboard lookup."""
-    markup, ok, _ = _inspect_source_markup(
-        tg, probe_chat_id, source_chat_id, source_message_id,
-        retries=0, cache_chat_id=cache_chat_id, cache_message_id=cache_message_id,
-    )
-    return markup if ok else None
 
 
 def _send_range(tg, source_chat_id, first_id, last_id, destination_id, cancel_event=None, probe_chat_id=None,
@@ -575,7 +550,7 @@ def _run_copy_job(tg, uid, state, source_chat_id, first_id, last_id, destination
                 for value in raw_ids
             ]
         total_copied = total_failed = total_unavailable = 0
-        lines = ["📊 Reports", "Copy task complete.", f"Source: {state.get('source_title') or state['source_chat_id']}"]
+        lines = ["Reports", "Copy task complete.", f"Source: {state.get('source_title') or state['source_chat_id']}"]
         for destination in destinations:
             if cancel_event.is_set():
                 break
@@ -643,7 +618,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if command == "/copy_messages":
             if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
                 if chat.get("type") == "private" and cid:
-                    tg("sendMessage", {"chat_id": cid, "text": "⛔ Only configured admins can use /copy_messages."})
+                    tg("sendMessage", {"chat_id": cid, "text": "Only configured admins can use /copy_messages."})
                 return True
             if state:
                 cancel_event = state.get("cancel_event")
@@ -844,55 +819,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
             if prompt_result.get("ok"):
                 state["progress_message_id"] = int((prompt_result.get("result") or {}).get("message_id") or 0)
 
-        if state.get("step") == "mode":
-            choice = text.strip().lower()
-            if choice in {"cancel", "back"}:
-                _cleanup(tg, uid, state, mid)
-                _STATES.pop(uid, None)
-                tg("sendMessage", {"chat_id": cid, "text": "Copy cancelled.", "reply_markup": {"remove_keyboard": True}})
-                return True
-            if choice in {"one by one", "one-by-one", "one by one message"}:
-                state["selection_mode"] = "one_by_one"
-                state["step"] = "messages"
-                state["source_message_ids"] = []
-                state["messages_received"] = 0
-                state["messages_delivered"] = 0
-                state["messages_failed"] = 0
-                _cleanup(tg, uid, state, mid)
-                prompt_result = _prompt(tg, uid, state, "Send or forward posts here one by one. Each post is copied immediately to every selected destination. When finished, send /done. Use /cancel to stop.", {"remove_keyboard": True})
-                if prompt_result.get("ok"):
-                    state["progress_message_id"] = int((prompt_result.get("result") or {}).get("message_id") or 0)
-                return True
-            if choice == "range":
-                state["selection_mode"] = "range"
-                state["step"] = "range_first"
-                _cleanup(tg, uid, state, mid)
-                _prompt(tg, uid, state, "Forward the FIRST and LAST messages from the same source channel/group. The bot must be an admin in the source chat. Every message ID between them will be copied.", {"remove_keyboard": True})
-                return True
-            _delete(tg, cid, mid)
-            return True
-
-        if state.get("step") == "range_first":
-            source_chat_id, source_message_id = _source_channel_message(msg, tg)
-            if source_chat_id is None:
-                _delete(tg, cid, mid)
-                _prompt(tg, uid, state, "Please forward the original FIRST message with source details visible.")
-                return True
-            ok, error = _bot_admin_check(tg, source_chat_id)
-            if not ok:
-                _delete(tg, cid, mid)
-                _prompt(tg, uid, state, "Source permission failed: " + error)
-                return True
-            state["source_chat_id"] = source_chat_id
-            state["source_first_id"] = source_message_id
-            source_info = tg("getChat", {"chat_id": source_chat_id})
-            source_data = (source_info.get("result") or {}) if source_info.get("ok") else {}
-            state["source_title"] = str(source_data.get("title") or source_data.get("username") or source_chat_id)
-            state["step"] = "range_last"
-            _cleanup(tg, uid, state, mid)
-            _prompt(tg, uid, state, "First message saved. Now forward the LAST message from the same source.")
-            return True
-
         if state.get("step") == "range_last":
             source_chat_id, source_message_id = _source_channel_message(msg, tg)
             if source_chat_id is None or source_chat_id != int(state.get("source_chat_id") or 0):
@@ -1009,7 +935,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 }
                 if source_markup and source_markup.get("inline_keyboard"):
                     copy_payload["reply_markup"] = _preserve_inline_button_labels(source_markup)
-                result = tg("copyMessage", copy_payload)
+                result = telegram_limits.call(tg, "copyMessage", copy_payload,
+                                              cancel_event=telegram_limits.current_event() or state.get("cancel_event"))
                 if result.get("ok"):
                     delivered += 1
                 else:

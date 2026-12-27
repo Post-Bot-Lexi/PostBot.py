@@ -195,44 +195,6 @@ async def _start_collecting(client, bot, timeout=PROMPT_TIMEOUT):
     return sent_at, prompt
 
 
-async def _collect_for_bot(client, bot, assigned, status_callback):
-    expected = len(assigned)
-    if not expected:
-        return []
-    last_error = None
-    for attempt in range(MAX_COUNT_RETRIES + 1):
-        try:
-            sent_at, prompt = await _start_collecting(client, bot)
-            if prompt is None:
-                raise RuntimeError(f"{bot}: no /anime prompt within {PROMPT_TIMEOUT}s")
-            for source_message in assigned:
-                await client.forward_messages(bot, source_message)
-                await asyncio.sleep(0.12)
-            panel, actual = await _find_count_panel(client, bot, sent_at, expected)
-            if panel is None or actual != expected:
-                last_error = RuntimeError(
-                    f"{bot}: expected {expected} collected messages, panel reported {actual!r}"
-                )
-                log.warning("%s count mismatch on attempt %s: expected %s, got %s",
-                            bot, attempt + 1, expected, actual)
-                continue
-            button = None
-            for row in (getattr(panel, "buttons", None) or []):
-                for candidate in row:
-                    if "generate links" in str(candidate.text or "").lower():
-                        button = candidate
-                        break
-                if button:
-                    break
-            if button is None:
-                raise RuntimeError(f"{bot}: count panel has no Generate Links button")
-            await button.click()
-            status_callback(f"{bot}: generation started ({expected} items).")
-            return [bot, expected, panel.id, sent_at]
-        except Exception as exc:
-            last_error = exc
-            log.exception("Collection attempt %s failed for %s", attempt + 1, bot)
-    raise RuntimeError(str(last_error or f"{bot}: collection failed"))
 
 
 async def _forward_range_message(client, destination, source, message_id):

@@ -15,11 +15,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 
-try:
-    from pymongo import MongoClient
-except Exception:
-    MongoClient = None
-
 from core import delivery_pin
 from core import telegram_limits
 from features import anime, change, auto_config as policy
@@ -32,9 +27,9 @@ _FIRST_PROMPT = "AUTO · STEP 1/3\nForward the FIRST video in the range (any lab
 
 
 def configure_storage(db):
-    global _SETTINGS, _DB_CLIENT
+    global _SETTINGS, _DATABASE
     _SETTINGS = db["settings"]
-    _DB_CLIENT = db.client
+    _DATABASE = db
 
 
 def _settings(job):
@@ -56,7 +51,7 @@ _LOCK = threading.RLock()
 _STATES = {}
 _RUNNING = set()
 _CANCEL_REQUESTED = set()
-_DB_CLIENT = None
+_DATABASE = None
 _JOBS = None
 _ITEMS = None
 _CAPTION_PARSE = None
@@ -91,21 +86,13 @@ def set_caption_engine(
 
 
 def _collections():
-    global _DB_CLIENT, _JOBS, _ITEMS
+    global _DATABASE, _JOBS, _ITEMS
     if _JOBS is not None and _ITEMS is not None:
         return _JOBS, _ITEMS
-    uri = os.environ.get("MONGODB_URI", "").strip()
-    database = os.environ.get("MONGODB_DATABASE", "").strip()
-    if not uri or not database or MongoClient is None:
+    db = _DATABASE
+    if db is None:
         return None, None
     try:
-        _DB_CLIENT = _DB_CLIENT if _DB_CLIENT is not None else MongoClient(
-            uri,
-            serverSelectionTimeoutMS=4000,
-            connectTimeoutMS=4000,
-            appname="PostAutoTemporaryJobs",
-        )
-        db = _DB_CLIENT[database]
         _JOBS = db["auto_jobs_temp"]
         _ITEMS = db["auto_job_items_temp"]
         _JOBS.create_index([("uid", 1), ("status", 1)], name="auto_temp_uid_status")
@@ -117,7 +104,7 @@ def _collections():
         return _JOBS, _ITEMS
     except Exception as exc:
         print(f"AUTO TEMP DB INIT ERROR: {type(exc).__name__}: {exc}", flush=True)
-        _DB_CLIENT = _JOBS = _ITEMS = None
+        _JOBS = _ITEMS = None
         return None, None
 
 

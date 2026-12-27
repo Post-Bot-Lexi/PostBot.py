@@ -21,28 +21,20 @@ from PIL import Image
 _LOCK = threading.RLock()
 _STATES = {}
 _TASK_QUEUE_RUNNING = set()
-_QUEUE_CLIENT = None
 _QUEUE_COLLECTION = None
 _QUEUE_ITEMS_COLLECTION = None
 _FILE_FIELDS = ("video", "document", "photo", "audio", "animation", "voice")
 
 def _queue_collection():
     """Return a Mongo collection for durable /change queue snapshots."""
-    global _QUEUE_CLIENT, _QUEUE_COLLECTION
-    if _QUEUE_COLLECTION is not None:
-        return _QUEUE_COLLECTION
-    uri = os.environ.get("MONGODB_URI", "").strip()
-    database = os.environ.get("MONGODB_DATABASE", "").strip()
-    if not uri or not database:
-        return None
-    try:
-        from pymongo import MongoClient
-        _QUEUE_CLIENT = MongoClient(uri, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000)
-        _QUEUE_COLLECTION = _QUEUE_CLIENT[database]["change_task_queues"]
-        return _QUEUE_COLLECTION
-    except Exception as exc:
-        print(f"CHANGE QUEUE DB INIT ERROR: {exc}", flush=True)
-        return None
+    return _QUEUE_COLLECTION
+
+
+def configure_storage(db):
+    global _QUEUE_COLLECTION, _QUEUE_ITEMS_COLLECTION
+    _QUEUE_COLLECTION = db["change_task_queues"]
+    _QUEUE_ITEMS_COLLECTION = None
+
 
 def _queue_items_collection():
     global _QUEUE_ITEMS_COLLECTION
@@ -912,22 +904,10 @@ def _telegram_source_message_unforwardable(payload):
     ))
 
 
-def _telegram_retry_delay(payload, attempt):
-    retry_after = (payload or {}).get("parameters", {}).get("retry_after")
-    if retry_after is not None:
-        try:
-            # Telegram's retry_after is authoritative: never cap or shorten it.
-            return max(1, int(retry_after))
-        except (TypeError, ValueError):
-            return 1
-    return min(8, 2 ** max(0, int(attempt)))
-
-
 def _telegram_http_post_with_retry(url, *args, **kwargs):
     """Retry only transient Telegram/network failures; rewind upload streams each time."""
     sending = str(url).rsplit("/", 1)[-1].startswith(("send", "copy", "forward"))
     files = kwargs.get("files") or {}
-    last_error = None
     attempt = 0
     while True:
         _check_process_cancelled()
@@ -946,16 +926,14 @@ def _telegram_http_post_with_retry(url, *args, **kwargs):
                 payload = {}
             if payload.get("ok") or not _telegram_retryable(payload, getattr(response, "status_code", None)):
                 return response
-            parameters = payload.get("parameters") or {}
-            is_flood_wait = int(payload.get("error_code") or getattr(response, "status_code", 0) or 0) == 429 or parameters.get("retry_after") is not None
-            if (sending or attempt >= 3) and not is_flood_wait:
+            if sending or attempt >= 3:
                 return response
-            last_error = payload.get("description") or "Telegram upload failed"
-            time.sleep(_telegram_retry_delay(payload, attempt))
-            attempt += int(not is_flood_wait)
+            time.sleep(2 ** attempt)
+            attempt += 1
             continue
-        except Exception as exc:
-            last_error = str(exc)
+        except telegram_limits.OperationCancelled:
+            raise
+        except Exception:
             if sending or attempt >= 3:
                 raise
             time.sleep(min(8, 2 ** attempt))
@@ -990,7 +968,7 @@ def _telegram_with_retry(call, *args, **kwargs):
             return result
         if attempt >= 3 or (args and str(args[0]).startswith(("send", "forward", "copy"))):
             return result
-        time.sleep(_telegram_retry_delay(result, attempt))
+        time.sleep(2 ** attempt)
         attempt += 1
 
 
@@ -1698,7 +1676,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             reason = "private_chat_required" if chat.get("type") != "private" else "admin_id_not_authorized"
             print(f"CHANGE BLOCKED uid={uid} reason={reason}", flush=True)
             if chat.get("type") == "private" and cid:
-                tg("sendMessage", {"chat_id": cid, "text": "⛔ Only configured admins can use /change. Verify this Telegram ID in ADMIN_ID/ADMIN_IDS."})
+                tg("sendMessage", {"chat_id": cid, "text": "Only configured admins can use /change. Check OWNER_IDS in the deployment settings."})
             return True
         if not _FIXED_DESTINATIONS:
             tg("sendMessage", {"chat_id": uid, "text": "Set processing destinations in /change_settings."})
@@ -1811,7 +1789,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             entities = msg.get("entities") or msg.get("caption_entities") or []
             embedded_cover = _cover_id(msg)
             if not isinstance(caption, str):
-                _prompt(tg, uid, state, "<b><u>✍️ CAPTION</u></b>\n\n<i>Send caption (poster included is okay), or None to keep current caption.</i>")
+                _prompt(tg, uid, state, "<b><u>CAPTION</u></b>\n\n<i>Send caption (poster included is okay), or None to keep current caption.</i>")
                 _delete(tg, cid, mid)
                 return True
             if caption.strip().lower() == "none":
@@ -1819,12 +1797,12 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 state["entities"] = []
             else:
                 if not caption.strip() or len(caption) > 1024:
-                    _prompt(tg, uid, state, "⚠️ Caption must be 1–1024 characters. Send a valid caption, or send none to keep the current caption.")
+                    _prompt(tg, uid, state, "Caption must be 1–1024 characters. Send a valid caption, or send none to keep the current caption.")
                     _delete(tg, cid, mid)
                     return True
                 _, count_error = _count_start(caption)
                 if count_error:
-                    _prompt(tg, uid, state, "⚠️ " + count_error + " Please correct the caption.")
+                    _prompt(tg, uid, state, "" + count_error + " Please correct the caption.")
                     _delete(tg, cid, mid)
                     return True
                 state["caption"] = caption
@@ -1847,7 +1825,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 return _begin_source_auto(tg, uid, state, mid)
             state["step"] = "cover"
             _cleanup(tg, uid, state, mid)
-            _prompt(tg, uid, state, "<b><u>🖼 COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only. Change at least one field.</i>")
+            _prompt(tg, uid, state, "<b><u>COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only. Change at least one field.</i>")
             return True
         if state.get("step") == "queue_confirm":
             if state.get("queue_recovery_pending"):
@@ -1975,7 +1953,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 return _begin_source_auto(tg, uid, state, mid)
             state["step"] = "cover"
             _cleanup(tg, uid, state, mid)
-            _prompt(tg, uid, state, "<b><u>🖼 COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only.</i>")
+            _prompt(tg, uid, state, "<b><u>COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only.</i>")
             return True
         if state["step"] == "quality_start":
             choice = text.strip().lower()
@@ -1989,7 +1967,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     return _begin_source_auto(tg, uid, state, mid)
                 state["step"] = "cover"
                 _cleanup(tg, uid, state, mid)
-                _prompt(tg, uid, state, "<b><u>🖼 COVER IMAGE</u></b>\n\n<i>Default quality selected: 480p → 1080p. Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only.</i>")
+                _prompt(tg, uid, state, "<b><u>COVER IMAGE</u></b>\n\n<i>Default quality selected: 480p → 1080p. Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only.</i>")
                 return True
             if choice in {"cancel", "back"}:
                 _cleanup(tg, uid, state, mid)
@@ -2027,7 +2005,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 return _begin_source_auto(tg, uid, state, mid)
             state["step"] = "cover"
             _cleanup(tg, uid, state, mid)
-            _prompt(tg, uid, state, "<b><u>🖼 COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only. Selected quality rounds process every selected source post.</i>")
+            _prompt(tg, uid, state, "<b><u>COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only. Selected quality rounds process every selected source post.</i>")
             return True
         if state["step"] == "quality_shift":
             if text.strip().lower() in {"cancel", "back"}:
@@ -2051,18 +2029,18 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 return _begin_source_auto(tg, uid, state, mid)
             state["step"] = "cover"
             _cleanup(tg, uid, state, mid)
-            _prompt(tg, uid, state, "<b><u>🖼 COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only. Change at least one field.</i>")
+            _prompt(tg, uid, state, "<b><u>COVER IMAGE</u></b>\n\n<i>Send a new cover image as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the original cover. Covers apply to video messages only. Change at least one field.</i>")
             return True
         if state["step"] == "cover":
             cover_id = _cover_id(msg)
             if text.lower() == "none":
                 cover_id = None
             elif not cover_id:
-                _prompt(tg, uid, state, "🖼 Send a cover as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the current cover.")
+                _prompt(tg, uid, state, "Send a cover as Photo or File/Document (JPG, PNG, WEBP), or send None to keep the current cover.")
                 _delete(tg, cid, mid)
                 return True
             if state.get("caption") is None and not cover_id:
-                _prompt(tg, uid, state, "⚠️ No changes selected. Provide a new caption or a cover image to continue.")
+                _prompt(tg, uid, state, "No changes selected. Provide a new caption or a cover image to continue.")
                 _delete(tg, cid, mid)
                 return True
             state["cover_id"] = cover_id
@@ -2110,7 +2088,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 state["step"] = "mode"
                 _cleanup(tg, uid, state, mid)
                 _prompt(tg, uid, state,
-                    "<b><u>📍 MESSAGE SELECTION</u></b>\n\n"
+                    "<b><u>MESSAGE SELECTION</u></b>\n\n"
                     "<i>One by One processes each message immediately in sequence; no /done needed. "
                     "Range copies every message between the first and last message from the same source chat. "
                     "Bot must be an admin in source and destination chats.</i>",
@@ -2178,7 +2156,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 state["selection_mode"] = "range"
                 state["step"] = "source_first"
                 _cleanup(tg, uid, state, mid)
-                _prompt(tg, uid, state, "<b><u>📍 SOURCE RANGE</u></b>\n\n<i>Forward the FIRST message or paste its Telegram link. Then forward the LAST message or paste its link from the SAME source chat. Every message ID between them is processed in order. If a message is deleted or unavailable, processing stops there rather than silently skipping ahead. Use /cancel to stop.</i>", {"remove_keyboard": True})
+                _prompt(tg, uid, state, "<b><u>SOURCE RANGE</u></b>\n\n<i>Forward the FIRST message or paste its Telegram link. Then forward the LAST message or paste its link from the SAME source chat. Every message ID between them is processed in order. If a message is deleted or unavailable, processing stops there rather than silently skipping ahead. Use /cancel to stop.</i>", {"remove_keyboard": True})
                 return True
             if choice in {"one by one", "one-by-one", "one by one message", "onebyone"}:
                 if state.get("queue_mode"):
@@ -2336,7 +2314,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if state.get("step") in {"source_first", "source_last"}:
             source_chat, source_mid = _forwarded_source_message(msg, tg)
             if not source_chat or not source_mid:
-                _prompt(tg, uid, state, "⚠️ Send a forwarded source message or paste its t.me message link. Hidden-source forwards cannot identify a range.")
+                _prompt(tg, uid, state, "Send a forwarded source message or paste its t.me message link. Hidden-source forwards cannot identify a range.")
                 _delete(tg, cid, mid)
                 return True
             if state["step"] == "source_first":
@@ -2352,12 +2330,12 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _progress_prompt(tg, uid, state, "<i>FIRST forward saved. Now forward the LAST message or paste its Telegram link from the SAME source chat.</i>")
                 return True
             if source_chat != int(state.get("source_chat_id") or 0):
-                _prompt(tg, uid, state, "⚠️ Both messages must belong to the same source chat. Send the correct LAST message or its Telegram link again.")
+                _prompt(tg, uid, state, "Both messages must belong to the same source chat. Send the correct LAST message or its Telegram link again.")
                 _delete(tg, cid, mid)
                 return True
             first_id = int(state.get("source_first_id") or 0)
             if source_mid < first_id:
-                _prompt(tg, uid, state, "⚠️ The LAST message is earlier than the FIRST message. Send the correct last message or its Telegram link.")
+                _prompt(tg, uid, state, "The LAST message is earlier than the FIRST message. Send the correct last message or its Telegram link.")
                 _delete(tg, cid, mid)
                 return True
             state["source_last_id"] = source_mid
@@ -2407,7 +2385,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 return True
             token = os.getenv("BOT_TOKEN", "").strip()
             if not token:
-                _prompt(tg, uid, state, "⚠️ BOT_TOKEN is missing; the message range cannot be copied. Your source message is kept; resend the LAST message after fixing the bot token.")
+                _prompt(tg, uid, state, "BOT_TOKEN is missing; the message range cannot be copied. Your source message is kept; resend the LAST message after fixing the bot token.")
                 return True
             if state.get("cover_id") and state.get("cover_is_photo") is False:
                 try:
@@ -2562,7 +2540,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     for future in as_completed(futures):
                         results_by_destination[futures[future]] = future.result()
                 outcomes = [(destination, results_by_destination[destination]) for destination in destinations]
-                summary = "✅ Range complete.\nSource ID range: {}–{} ({} IDs checked)".format(first_id, source_mid, total_ids)
+                summary = "✨ Range complete.\nSource ID range: {}–{} ({} IDs checked)".format(first_id, source_mid, total_ids)
                 names = {str(item.get("id")): str(item.get("title") or "Destination") for item in state.get("destination_names") or []}
                 for destination, outcome in outcomes:
                     summary += "\nDestination {}: delivered {}, skipped {}, deleted/unavailable ignored {}, errors {}".format(
@@ -2594,7 +2572,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 tg("sendMessage", {"chat_id": uid, "text": str(exc)})
             except Exception as exc:
                 state["change_task_failed"] = True
-                _prompt(tg, uid, state, "⚠️ Error while processing the range: " + str(exc)[:250])
+                _prompt(tg, uid, state, "Error while processing the range: " + str(exc)[:250])
             finally:
                 _STATES.pop(uid, None)
             return True
@@ -2632,15 +2610,17 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 or str(name or "").lower().endswith((".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".mpeg", ".mpg", ".3gp"))
             ))
             if job.get("delivery_mode") == "video" and not is_video_file:
-                _prompt(tg, uid, state, "⚠️ Video mode needs a video file (video message or a video document such as MP4). Choose Normal for other file types.")
+                _prompt(tg, uid, state, "Video mode needs a video file (video message or a video document such as MP4). Choose Normal for other file types.")
                 _delete(tg, cid, mid)
                 return True
             if job.get("cover_id") and not is_video_file and job.get("delivery_mode") == "video":
-                _prompt(tg, uid, state, "⚠️ A custom cover can only be applied to a video. Send a video file in Video mode, or restart and choose Normal.")
+                _prompt(tg, uid, state, "A custom cover can only be applied to a video. Send a video file in Video mode, or restart and choose Normal.")
                 
                 _delete(tg, cid, mid)
                 return True
             _STATES[uid]["step"] = "file"
+        else:
+            return False
         token = os.getenv("BOT_TOKEN", "").strip()
         try:
             if not token:

@@ -292,7 +292,7 @@ class _DatabaseRouter:
         self._mongo_db = mongo_db
         self._memory_db = _MemoryDatabase()
         self._aliases = {"b2_post_drafts": "drafts"}
-        self._durable_collections = {"drafts", "process_cancel_fences"}
+        self._durable_collections = {"drafts", "process_cancel_fences", "bot_users", "bot_source_keyboards", "b2_post_templates", "scan_tasks"}
 
     def __getitem__(self, name):
         physical = self._aliases.get(name, name)
@@ -442,7 +442,8 @@ class MongoStorage:
         self._ensure_indexes()
 
     def table(self, name):
-        self._ensure_indexes()
+        if not self._indexes_ready:
+            self._ensure_indexes()
         return MongoQuery(self, name)
 
     def _ensure_indexes(self):
@@ -453,6 +454,10 @@ class MongoStorage:
             if self._indexes_ready:
                 return
             indexes = (
+                ("bot_users", [("telegram_id", ASCENDING)], "uniq_bot_user_telegram_id"),
+                ("bot_source_keyboards", [("key", ASCENDING)], "uniq_bot_source_keyboard_key"),
+                ("b2_post_templates", [("id", ASCENDING)], "uniq_b2_post_template_id"),
+                ("scan_tasks", [("uid", ASCENDING)], "uniq_scan_task_uid"),
                 ("drafts", [("id", ASCENDING)], "uniq_draft_id"),
                 ("process_cancel_fences", [("uid", ASCENDING)], "uniq_process_cancel_fence_uid"),
             )

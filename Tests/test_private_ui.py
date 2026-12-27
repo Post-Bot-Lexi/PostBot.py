@@ -33,7 +33,7 @@ class ChatHarness(unittest.TestCase):
         self.last = 400
         self.chat = {"type": "private", "id": self.uid}
         for key in ("ACTIVE_PANELS", "ACTIVE_CHAT_PANELS", "PRIVATE_TRANSIENT_MESSAGES",
-                    "COMMAND_PANEL_IDS_MEMORY", "SESSIONS", "PAGE_PARENTS", "DIRECT_PAGES",
+                    "COMMAND_PANEL_IDS_MEMORY", "SESSIONS",
                     "BUILDER_PREVIEWS", "PICKER_ANCHORS"):
             self.stack.enter_context(patch.object(bot, key, {}))
         self.stack.enter_context(patch.object(replace_media, "_STATES", {}))
@@ -74,9 +74,9 @@ class OwnerChat(ChatHarness):
         self.assertEqual(self.calls[0][0], "sendMessage")
         self.assertEqual(self.back(first), [])
         self.assertEqual(first["text"], "<u><b>Pᴏsᴛ</b></u>\n\n<i>Create a post, edit a saved draft, or preview it before publishing.</i>")
-        self.tap(401, "post_import")
-        self.assertEqual(self.back(self.calls[-1][1]), ["post"])
-        self.tap(401, "post")
+        self.tap(401, "p/post_import")
+        self.assertEqual(self.back(self.calls[-1][1]), ["p/post"])
+        self.tap(401, "p/post")
         self.assertEqual(self.back(self.calls[-1][1]), [])
         self.message(21, text="/start")
         self.tap(402, "post")
@@ -225,9 +225,11 @@ class OwnerChat(ChatHarness):
 
     def test_settings_entry_remembers_where_navigation_started(self):
         self.message(1, text="/settings")
-        self.tap(401, "post", text="BOT SETTINGS")
-        self.assertEqual(self.back(self.calls[-1][1]), ["settings"])
-        self.tap(401, "settings")
+        from features import ongoing
+        with patch.object(ongoing, "_load_settings", return_value={}):
+            self.tap(401, "s/cfg:open:ongoing", text="BOT SETTINGS")
+        self.assertEqual(self.back(self.calls[-1][1]), ["s/settings"])
+        self.tap(401, "s/settings")
         self.assertEqual(self.back(self.calls[-1][1]), [])
         self.message(2, text="/start")
         self.tap(402, "settings")
@@ -318,7 +320,7 @@ class TaskMessages(ChatHarness):
         for mod, names in [(anime, ("_DB_COLLECTION", "_QUEUE_COLLECTION", "_QUEUE_ITEMS_COLLECTION")),
                            (change, ("_QUEUE_COLLECTION", "_QUEUE_ITEMS_COLLECTION")),
                            (auto, ("_JOBS", "_ITEMS", "_SETTINGS")), (addadmin, ("_COLLECTION",)),
-                           (copy_queue, ("_ITEMS", "_PREFERENCES"))]:
+                           (copy_queue, ("_ITEMS",))]:
             for name in names:
                 self.stack.enter_context(patch.object(mod, name, _MemoryCollection()))
         self.stack.enter_context(patch.object(anime, "_validate_target", return_value=(True, "", {"title": "Example"}, 1)))
@@ -772,12 +774,12 @@ class UniversalPrivateUI(ChatHarness):
         self.assertEqual(self.calls[0][0], "sendMessage")
         self.assertEqual({i for m, p in self.calls if m == "deleteMessages" for i in p["message_ids"]}, {42, 990})
 
-    def test_short_panel_guidance_and_stable_format(self):
+    def test_short_panel_does_not_invent_copy(self):
         import re
         for label in ("Confirm", "Back", "Add Item", "Preview", "Remove", "Start", "Edit"):
             rows = [[bot.btn(label, "sample")]]
             text = formatting.panel("settings\n\nDraft", rows=rows)
             self.assertTrue(text.startswith("<u><b>Sᴇᴛᴛɪɴɢs</b></u>\n\n<i>"))
-            self.assertGreaterEqual(len(re.sub("<[^>]+>", "", text.split("\n\n", 1)[1])), 48)
+            self.assertEqual(text.split("\n\n", 1)[1], "<i>Draft</i>")
             self.assertEqual(formatting.panel(text, rows=rows), text)
             self.assertNotIn("Could not open settings.", text)

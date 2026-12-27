@@ -138,7 +138,13 @@ class AddAdminTests(unittest.TestCase):
 
     def test_confirmation_runs_mtproto(self):
         calls = []
-        tg = lambda method, payload: calls.append((method, payload)) or {"ok": True}
+        import threading
+        finished = threading.Event()
+        def tg(method, payload):
+            calls.append((method, payload))
+            if "promoted via MTProto" in payload.get("text", ""):
+                finished.set()
+            return {"ok": True}
         addadmin._STATES[55] = {"step": "confirm", "chat_id": -100123, "user_ids": ["alpha_user"]}
         with patch.object(addadmin, "_promote_all", return_value=["@alpha_user: promoted via MTProto"]):
             handled = addadmin.handle_message(
@@ -146,6 +152,7 @@ class AddAdminTests(unittest.TestCase):
                 tg, lambda uid: True, {55}
             )
         self.assertTrue(handled)
+        self.assertTrue(finished.wait(2))
         self.assertTrue(any("promoted via MTProto" in payload.get("text", "") for method, payload in calls))
 
 

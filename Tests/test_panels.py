@@ -141,7 +141,6 @@ class PostDestinationPromptTests(unittest.TestCase):
             patch.object(bot, "extract_media", return_value=media),
             patch.object(bot, "draft_save", return_value=True),
             patch.object(bot, "log_activity"),
-            patch.object(bot, "_title_emoji_panel_clear"),
             patch.object(bot, "_delete_admin_input_async") as delete_input,
             patch.object(bot, "_post_return", return_value={"ok": True}),
         ):
@@ -428,7 +427,6 @@ class PersistentPanelTests(unittest.TestCase):
             patch.object(bot, "_destination_targets", return_value=targets),
             patch.object(bot, "publish_payload", return_value=("sendMessage", {})),
             patch.object(bot, "_execute_publish_confirmation", return_value={"ok": True}) as execute,
-            patch.object(bot, "_confirm_panel") as confirm,
         ):
             result = bot.publish(uid, uid, draft)
 
@@ -439,7 +437,6 @@ class PersistentPanelTests(unittest.TestCase):
             "targets": targets, "delivery_action": "new",
         })
         execute.assert_called_once_with(uid, uid, draft)
-        confirm.assert_not_called()
     def test_post_return_to_media_uses_media_menu_without_starting_replacement(self):
         uid = 12345
         draft = {"id": "media-return"}
@@ -449,7 +446,6 @@ class PersistentPanelTests(unittest.TestCase):
             patch.object(bot, "_builder_preview_record", return_value=None),
             patch.object(bot, "_builder_preview_payload", return_value=("sendMessage", {})),
             patch.object(bot, "_builder_preview_refresh"),
-            patch.object(bot, "_title_emoji_panel_clear"),
             patch.object(bot, "_clear_session"),
             patch.object(bot, "_active_panel_for_chat", return_value=(uid, 77)),
             patch.object(bot, "_choose_post_media", return_value={"ok": True}) as open_media,
@@ -694,7 +690,6 @@ class PersistentPanelTests(unittest.TestCase):
             patch.object(bot, "_builder_preview_refresh") as refresh,
             patch.object(bot, "_active_panel_for_chat", return_value=(uid, 77)),
             patch.object(bot, "_session", return_value={"return_cb": "p_btn_edit:draft-1:i:3"}),
-            patch.object(bot, "_title_emoji_panel_clear"),
             patch.object(bot, "_clear_session"),
             patch.object(bot, "_button_index_from_ref", return_value=3) as resolve_index,
             patch.object(bot, "button_settings_menu") as button_settings,
@@ -773,7 +768,6 @@ class PersistentPanelTests(unittest.TestCase):
             patch.object(bot, "_builder_preview_refresh") as refresh,
             patch.object(bot, "_active_panel_for_chat", return_value=(uid, 77)),
             patch.object(bot, "_session", return_value={"return_cb": "p_open:stale"}),
-            patch.object(bot, "_title_emoji_panel_clear"),
             patch.object(bot, "_clear_session"),
             patch.object(bot, "button_format_menu", return_value={"ok": True}) as format_menu,
             patch.object(bot, "button_rows_menu") as rows_menu,
@@ -796,7 +790,6 @@ class PersistentPanelTests(unittest.TestCase):
             patch.object(bot, "_builder_preview_refresh"),
             patch.object(bot, "_active_panel_for_chat", return_value=(uid, 77)),
             patch.object(bot, "_session", return_value={}),
-            patch.object(bot, "_title_emoji_panel_clear"),
             patch.object(bot, "_clear_session"),
             patch.object(bot, "button_rows_menu", return_value={"ok": True}) as rows_menu,
             patch.object(bot, "button_format_menu") as format_menu,

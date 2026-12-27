@@ -177,7 +177,7 @@ class TestRateLimits(TestCase):
         def send(method, payload):
             return limits.post(session, method, json=payload).json()
 
-        with patch.object(limits.time, "sleep", lambda delay: cancelled.set()):
+        with patch.object(cancelled, "wait", side_effect=lambda delay: cancelled.set() or True):
             status, _ = allpromo._copy_one(send, 1, 2, -1001, {}, cancelled)
         self.assertEqual(status, "cancelled")
         self.assertEqual(session.post.call_count, 1)
@@ -257,14 +257,14 @@ class TestRateLimits(TestCase):
 
         state = {"step": "sending", "cancel_event": threading.Event()}
         with patch.object(allpromo, "_PENDING", pending), patch.object(allpromo, "_STATES", {7: state}):
-            with patch.object(limits.time, "sleep", side_effect=SystemExit), self.assertRaises(SystemExit):
+            with patch.object(state["cancel_event"], "wait", side_effect=SystemExit), self.assertRaises(SystemExit):
                 allpromo._run_delivery(tg, 7, state, 8, [-11, -12, -13], None)
             self.assertEqual(pending.find_one({"_id": 7})["offset"], 1)
             allpromo._STATES.clear()
             self.now += 10
             # Use the task's own deadline even when no global deadline survives.
             with patch.object(limits, "gate", limits.Deadlines(clock=lambda: self.now)), \
-                    patch.object(limits.time, "sleep", self.sleep):
+                    patch.object(limits.Deadlines, "wait_event", lambda _, event, t: self.sleep(t)), patch.object(limits.time, "sleep", self.sleep):
                 allpromo.recover_pending(tg, lambda _: True, {7}, pending)
                 allpromo._STATES[7]["worker"].join(3)
             self.assertEqual(calls, [(-11, 100), (-12, 100), (-12, 145), (-13, 145)])
@@ -315,7 +315,7 @@ class CopyCheckpointTests(TestCase):
 
         with (patch.object(copy_queue, "_ITEMS", items), patch.object(forward, "_STATES", {}),
               patch.object(limits, "gate", gate)):
-            with patch.object(limits.time, "sleep", side_effect=SystemExit), self.assertRaises(SystemExit):
+            with patch.object(gate, "wait_event", side_effect=SystemExit), self.assertRaises(SystemExit):
                 copy_queue._run(tg, 7, {}, copy_queue.tasks(7), threading.Event(), forward._send_range)
             saved = copy_queue.tasks(7)
             checkpoint = saved[0]
@@ -326,6 +326,7 @@ class CopyCheckpointTests(TestCase):
             now[0] += 15
             restored = limits.Deadlines(deadlines, clock=lambda: now[0])
             with (patch.object(limits, "gate", restored),
+                  patch.object(restored, "wait_event", lambda event, t: now.__setitem__(0, now[0] + t)),
                   patch.object(limits.time, "sleep", lambda t: now.__setitem__(0, now[0] + t))):
                 forward.recover_pending(tg, lambda _: True, {7}, lambda _: [(7, 101)])
                 forward._STATES[7]["worker"].join(3)

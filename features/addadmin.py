@@ -1,9 +1,5 @@
-"""Owner-only helper for promoting a bounded list of users in one selected chat.
-
-Telegram's Bot API cannot reliably resolve arbitrary personal @usernames to user IDs.
-Numeric IDs are accepted directly; unresolved usernames can be completed with Telegram's
-native user picker before the chat picker is shown.
-"""
+"""Promote public usernames in the channels or groups selected by an owner."""
+from core.mtproto_admin import PromotionCancel
 from features import destination_picker
 import re
 import threading
@@ -11,8 +7,7 @@ import time
 
 _LOCK = threading.RLock()
 _STATES = {}
-_USERS_REQUEST_ID = 93103
-_BOTS_REQUEST_ID = 93104
+_RUNNING = {}
 _CHANNEL_REQUEST_ID = 93101
 _GROUP_REQUEST_ID = 93102
 
@@ -60,6 +55,9 @@ def _state_save(uid, state):
 
 def _state_pop(uid):
     uid = int(uid)
+    event = _RUNNING.pop(uid, None)
+    if event is not None:
+        event.set()
     _STATES.pop(uid, None)
     try:
         _collection().delete_one({"_id": uid})
@@ -154,35 +152,8 @@ def _parse_recipients(raw, tg=None):
     return names, []
 
 
-def _username_refs(raw, tg=None):
-    return {}
 
 
-def _users_picker(max_quantity=10):
-    quantity = max(1, min(10, int(max_quantity)))
-    return {
-        "keyboard": [[{
-            "text": "Select Users",
-            "request_users": {
-                "request_id": _USERS_REQUEST_ID,
-                "user_is_bot": False,
-                "max_quantity": quantity,
-                "request_name": True,
-                "request_username": True,
-            },
-        }, {
-            "text": "Select Bots",
-            "request_users": {
-                "request_id": _BOTS_REQUEST_ID,
-                "user_is_bot": True,
-                "max_quantity": quantity,
-                "request_name": True,
-                "request_username": True,
-            },
-        }]],
-        "resize_keyboard": True,
-        "one_time_keyboard": True,
-    }
 
 
 def _chat_picker():
@@ -208,7 +179,31 @@ def _show_targets(tg, uid, state, notice):
     return result
 
 
-def _promote_all(uid, tg, state, report_callback=None):
+def _start_promotion(tg, uid, state):
+    # Claim the confirmation once. Never recover an interrupted promotion.
+    if uid in _RUNNING:
+        return
+    event = _RUNNING[uid] = PromotionCancel()
+    _state_save(uid, dict(state, step="processing"))
+
+    def run():
+        try:
+            try:
+                results = _promote_all(uid, tg, state, cancel_event=event)
+            except Exception as exc:
+                results = [f"Promotion stopped. {str(exc)[:220]}"]
+            if not event.is_set():
+                _send_reports(tg, uid, results)
+        finally:
+            with _LOCK:
+                if _RUNNING.get(uid) is event:
+                    _RUNNING.pop(uid)
+                    _state_pop(uid)
+
+    threading.Thread(target=run, name=f"promote-{uid}", daemon=True).start()
+
+
+def _promote_all(uid, tg, state, report_callback=None, cancel_event=None):
     # Promotion is exclusively performed through the logged-in MTProto account.
     # No Bot API promotion fallback is attempted.
     try:
@@ -225,6 +220,8 @@ def _promote_all(uid, tg, state, report_callback=None):
         }]
     results = []
     for destination in destinations:
+        if cancel_event is not None and cancel_event.is_set():
+            break
         title = str(destination.get("chat_title") or destination.get("chat_id") or "Selected chat")
         try:
             report = promote_accounts(
@@ -232,6 +229,7 @@ def _promote_all(uid, tg, state, report_callback=None):
                 target_names=targets,
                 bot_names=bot_ids,
                 user_refs=state.get("user_refs") or {},
+                **({"cancel_event": cancel_event} if cancel_event is not None else {}),
             )
             destination_report = "{}:\n{}".format(
                 title, "\n".join(report or ["No promotion results returned."]),
@@ -306,6 +304,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _send(tg, cid, "Only configured admins can use /add_admin in the bot's private chat.")
             return True
         with _LOCK:
+            if uid in _RUNNING:
+                _state_pop(uid)
             state = {"step": "recipients"}
             _state_save(uid, state)
         prompt = _prompt_send(
@@ -327,40 +327,6 @@ def handle_message(msg, tg, is_admin, admin_ids):
         if command == "/cancel" or text.lower() == "cancel":
             _state_pop(uid)
             _send(tg, uid, "Admin promotion cancelled.", {"remove_keyboard": True})
-            _remove(tg, cid, mid)
-            return True
-
-        shared_users = msg.get("users_shared") or {}
-        if state.get("step") == "users_picker" and shared_users.get("request_id") in {_USERS_REQUEST_ID, _BOTS_REQUEST_ID}:
-            request_id = shared_users.get("request_id")
-            shared = shared_users.get("users") or [
-                {"user_id": value} for value in (shared_users.get("user_ids") or [])
-            ]
-            seen = set(state.get("user_ids") or []) | set(state.get("bot_ids") or [])
-            destination = "bot_ids" if request_id == _BOTS_REQUEST_ID else "user_ids"
-            for item in shared:
-                if isinstance(item, dict):
-                    try:
-                        value = int(item.get("user_id") or item.get("id") or 0)
-                    except (TypeError, ValueError):
-                        value = 0
-                    if value and value > 0 and value not in seen and len(seen) < 25:
-                        state.setdefault(destination, []).append(value)
-                        username = str(item.get("username") or "").strip().lstrip("@")
-                        if username and re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
-                            state.setdefault("user_refs", {})[str(value)] = username
-                        seen.add(value)
-            if not (state.get("user_ids") or state.get("bot_ids")):
-                _send(tg, uid, "No accounts were selected. Choose Select Users or Select Bots, or send numeric IDs.", _users_picker())
-                return True
-            state["step"] = "chat_picker"
-            _state_save(uid, state)
-            selected_count = len(state.get("user_ids") or []) + len(state.get("bot_ids") or [])
-            _prompt_send(
-                tg, uid,
-                "{} account(s) selected. Select the channel or group where they should become administrators.".format(selected_count),
-                _chat_picker(),
-            )
             _remove(tg, cid, mid)
             return True
 
@@ -444,17 +410,8 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 _send(tg, uid, "Tap Confirm or Cancel.")
                 _remove(tg, cid, mid)
                 return True
-            processing = _send(tg, uid, "Processing administrator promotions...")
-            print(f"ADDADMIN PROCESSING PROMPT uid={uid} sent={bool((processing or {}).get('ok'))} error={str((processing or {}).get('description') or '')[:220]}", flush=True)
-            try:
-                print(f"ADDADMIN PROMOTION START uid={uid} users={len(state.get('user_ids') or [])} bots={len(state.get('bot_ids') or [])} destinations={len(state.get('chat_targets') or [])}", flush=True)
-                results = _promote_all(uid, tg, state)
-            except Exception as exc:
-                results = ["Promotion process stopped: {}".format(str(exc)[:220])]
-                print(f"ADDADMIN PROMOTION ERROR uid={uid}: {exc}", flush=True)
-            _state_pop(uid)
-            _send_reports(tg, uid, results)
-            print(f"ADDADMIN PROMOTION REPORT uid={uid} destinations={len(results)} delivered separately", flush=True)
+            _send(tg, uid, "Processing administrator promotions...")
+            _start_promotion(tg, uid, state)
             _remove(tg, cid, mid)
             return True
     return False
@@ -472,7 +429,7 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer_callback):
     """Handle addadmin review inline-button actions."""
     uid = int((cq.get("from") or {}).get("id") or 0)
     data = str(cq.get("data") or "")
-    if data not in {"addadmin_confirm", "addadmin_cancel", "addadmin_targets", "addadmin_recipients"}: return False
+    if data not in {"addadmin_confirm", "addadmin_cancel", "addadmin_targets"}: return False
     if uid not in admin_ids or not is_admin(uid):
         answer_callback(cq.get("id"), "Not authorized.", True); return True
     with _LOCK:
@@ -480,9 +437,7 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer_callback):
         message = cq.get("message") or {}
         if state and state.get("prompt_id") and state["prompt_id"] != message.get("message_id"):
             return True
-        if data == "addadmin_recipients" and state and state["step"] == "chat_picker":
-            return _return_to_recipients(tg, uid, state)
-        if not state or state.get("step") != "confirm" or data == "addadmin_recipients":
+        if not state or state.get("step") != "confirm":
             answer_callback(cq.get("id"), "This confirmation has expired.", True); return True
         message = cq.get("message") or {}
         message_chat_id = int((message.get("chat") or {}).get("id") or uid)
@@ -499,10 +454,7 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer_callback):
             return True
         answer_callback(cq.get("id"), "Promotion started.")
         _send(tg, uid, "Processing administrator promotions...")
-        try: results = _promote_all(uid, tg, state)
-        except Exception as exc: results = ["Promotion process stopped: {}".format(str(exc)[:220])]
-        _state_pop(uid)
-        _send_reports(tg, uid, results)
+        _start_promotion(tg, uid, state)
         try: tg("editMessageReplyMarkup", {"chat_id": message_chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}})
         except Exception: pass
         return True

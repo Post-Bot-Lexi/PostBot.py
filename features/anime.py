@@ -14,27 +14,29 @@ from features import destination_picker as _destination_picker
 from datetime import datetime, timezone
 
 try:
-    from pymongo import MongoClient, UpdateOne
+    from pymongo import UpdateOne
 except Exception:
-    MongoClient = None
     UpdateOne = None
 
 _LOCK = threading.RLock()
 _STATES = {}
 _MAX_POSTS = 5
 _FIXED_DESTINATIONS = tuple(int(value.strip()) for value in os.environ.get("ANIME_DESTINATION_ID", "").split(",") if value.strip())
-_DB_CLIENT = None
+_DATABASE = None
 _DB_COLLECTION = None
 _QUEUE_COLLECTION = None
 _QUEUE_ITEMS_COLLECTION = None
 _GENERATED_LINK_COLLECTION = None
 
+def configure_storage(db):
+    global _DATABASE, _DB_COLLECTION
+    _DATABASE, _DB_COLLECTION = db, None
+
+
 def _session_collection():
-    global _DB_CLIENT, _DB_COLLECTION
+    global _DATABASE, _DB_COLLECTION
     if _DB_COLLECTION is not None:
         return _DB_COLLECTION
-    uri = os.environ.get("MONGODB_URI", "").strip()
-    database = os.environ.get("MONGODB_DATABASE", "").strip()  # Use Render-configured database.
     # Anime processing sessions are runtime state, not shared bot data.
     # Keep each bot's active process in its own collection while drafts and
     # other persistent user data continue using the shared collections.
@@ -43,11 +45,10 @@ def _session_collection():
         os.environ.get("BOT_INSTANCE_ID", "primary").strip().lower(),
     ) or "primary"
     collection_name = "anime_sessions" if instance_id == "primary" else f"bot_{instance_id}__anime_sessions"
-    if not uri or not database or MongoClient is None:
+    if _DATABASE is None:
         return None
     try:
-        _DB_CLIENT = MongoClient(uri, serverSelectionTimeoutMS=3000, connectTimeoutMS=3000, appname="PostAnimeSession")
-        _DB_COLLECTION = _DB_CLIENT[database][collection_name]
+        _DB_COLLECTION = _DATABASE[collection_name]
         # Anime sessions can hold hundreds/thousands of links. Never expire
         # collected links automatically; completed/cancelled flows delete them.
         # Remove the old 24-hour TTL index and keep a normal updated_at index.
@@ -59,7 +60,8 @@ def _session_collection():
         return _DB_COLLECTION
     except Exception as exc:
         print(f"ANIME SESSION DB INIT ERROR: {exc}", flush=True)
-        _DB_CLIENT = _DB_COLLECTION = None
+        if _DB_COLLECTION is not None:
+            return _DB_COLLECTION
         return None
 
 def _bson_safe_state(value):
@@ -1507,15 +1509,6 @@ def _buttons(msg):
     return result
 
 
-def _small_caps_label(value):
-    small = {
-        "a":"ᴀ","b":"ʙ","c":"ᴄ","d":"ᴅ","e":"ᴇ","f":"ғ","g":"ɢ",
-        "h":"ʜ","i":"ɪ","j":"ᴊ","k":"ᴋ","l":"ʟ","m":"ᴍ","n":"ɴ",
-        "o":"ᴏ","p":"ᴘ","q":"ǫ","r":"ʀ","s":"ꜱ","t":"ᴛ","u":"ᴜ",
-        "v":"ᴠ","w":"ᴡ","x":"ˣ","y":"ʏ","z":"ᴢ",
-    }
-    table = str.maketrans({**small, **{key.upper(): val for key, val in small.items()}})
-    return re.sub(r"[A-Za-z]+", lambda match: match.group(0).translate(table), str(value or ""))
 
 
 def _set_button_url(post, button_ref, url):
@@ -1526,7 +1519,7 @@ def _set_button_url(post, button_ref, url):
     if row >= len(rows) or idx >= len(rows[row]):
         return False
     # Replace the action with a URL while preserving visual button options
-    # such as Telegram's button colour and custom-emoji icon.
+    # such as Telegram's button color and custom-emoji icon.
     button = dict(rows[row][idx] or {})
     for action_key in (
         "callback_data", "web_app", "login_url", "switch_inline_query",
@@ -1865,9 +1858,9 @@ def _send_multiple_qualities_round(tg, uid, state):
             state["step"] = "paused_delivery"
             _persist_state(uid, state)
             panel_id = int(state.get("range_panel_id") or 0)
-            payload = {"chat_id": uid, "text": "Anime delivery paused.\\n\\n" +
+            payload = {"chat_id": uid, "text": "Anime delivery paused.\n\n" +
                 str(state.get("delivery_error") or "Telegram delivery failed.") +
-                "\\n\\nRetry will resume from the saved range cursor.",
+                "\n\nRetry will resume from the saved range cursor.",
                 "reply_markup": {"inline_keyboard": [[{"text": "Retry", "callback_data": "anime:range_retry"}],
                                                     [{"text": "Cancel", "callback_data": "anime:cancel"}]]}}
             if panel_id:
@@ -1881,8 +1874,8 @@ def _send_multiple_qualities_round(tg, uid, state):
         else:
             tg("sendMessage", {
                 "chat_id": uid,
-                "text": "⏸ Anime delivery paused.\\n\\n" + str(state.get("delivery_error") or "Telegram delivery failed.") +
-                "\\n\\nRetry will skip qualities already delivered and resume from the same episode and count.",
+                "text": "Anime delivery paused.\n\n" + str(state.get("delivery_error") or "Telegram delivery failed.") +
+                "\n\nRetry will skip qualities already delivered and resume from the same episode and count.",
                 "reply_markup": {"inline_keyboard": [
                     [{"text": "Retry", "callback_data": "anime:retry"}],
                     [{"text": "Cancel", "callback_data": "anime:cancel"}],
@@ -1916,7 +1909,7 @@ def _send_multiple_qualities_round(tg, uid, state):
             state["delivery_error"] = "Delivered quality stages, but the round commit failed. Retry will resume from the saved ledger."
             _persist_state(uid, state)
             panel_id = int(state.get("range_panel_id") or 0)
-            payload = {"chat_id": uid, "text": "Anime delivery paused.\\n\\n" + state["delivery_error"],
+            payload = {"chat_id": uid, "text": "Anime delivery paused.\n\n" + state["delivery_error"],
                 "reply_markup": {"inline_keyboard": [[{"text": "Retry", "callback_data": "anime:range_retry"}],
                                                     [{"text": "Cancel", "callback_data": "anime:cancel"}]]}}
             if panel_id:
@@ -1944,7 +1937,7 @@ def _send_multiple_qualities_round(tg, uid, state):
         _persist_state(uid, state)
         tg("sendMessage", {
             "chat_id": uid,
-            "text": "⏸ Anime progress save failed.\n\n" + state["delivery_error"],
+            "text": "Anime progress save failed.\n\n" + state["delivery_error"],
             "reply_markup": {"inline_keyboard": [
                 [{"text": "Retry", "callback_data": "anime:retry"}],
                 [{"text": "Cancel", "callback_data": "anime:cancel"}],
@@ -2085,7 +2078,7 @@ def _send_round(tg, uid, state):
         else:
             tg("sendMessage", {
                 "chat_id": uid,
-                "text": "⏸ Anime delivery paused.\n\n" + str(state.get("delivery_error") or "Telegram delivery failed.") +
+                "text": "Anime delivery paused.\n\n" + str(state.get("delivery_error") or "Telegram delivery failed.") +
                 "\n\nRetry will skip posts already delivered and resume from the last saved position.",
                 "reply_markup": {"inline_keyboard": [
                     [{"text": "Retry", "callback_data": "anime:retry"}],
@@ -3248,7 +3241,7 @@ def _bulk_validate_links(state):
         if missing_numbers:
             return "Missing episode numbers from count start:\n" + ", ".join(map(str, missing_numbers[:100])) + "\nSend missing links, then tap Done."
     if state.get("bulk_conflicts"):
-        return "Conflicting duplicate links mile:\n" + "\n".join(state["bulk_conflicts"][:15])
+        return "Conflicting duplicate links found:\n" + "\n".join(state["bulk_conflicts"][:15])
     errors = []
     for episode in sorted(links, key=lambda item: int(item)):
         available = set((links.get(episode) or {}).keys())
@@ -3379,7 +3372,7 @@ def _bulk_process(tg, uid, state):
                 _pin_confirmed(tg, uid, state, destination_id, deliveries[delivery_key]["message_id"])
             if post_failed:
                 tg("sendMessage", {
-                    "chat_id": uid, "text": "⏸ Bulk processing paused.\n\n" + state["bulk_last_error"] +
+                    "chat_id": uid, "text": "Bulk processing paused.\n\n" + state["bulk_last_error"] +
                     "\n\nRetry will skip posts already delivered and resume from the saved position.",
                     "reply_markup": {"inline_keyboard": [[{"text": "Retry", "callback_data": "anime:bulk_retry"}], [{"text": "Cancel", "callback_data": "anime:cancel"}]]},
                 })
@@ -3462,7 +3455,7 @@ def _bulk_process_without_links(tg, uid, state):
             _pin_confirmed(tg, uid, state, destination_id, deliveries[key]["message_id"])
             sent += 1
         if failed:
-            tg("sendMessage", {"chat_id": uid, "text": "⏸ Bulk delivery paused.\n\n" + state["bulk_last_error"], "reply_markup": {"inline_keyboard": [[{"text": "Retry", "callback_data": "anime:bulk_retry"}], [{"text": "Cancel", "callback_data": "anime:cancel"}]]}})
+            tg("sendMessage", {"chat_id": uid, "text": "Bulk delivery paused.\n\n" + state["bulk_last_error"], "reply_markup": {"inline_keyboard": [[{"text": "Retry", "callback_data": "anime:bulk_retry"}], [{"text": "Cancel", "callback_data": "anime:cancel"}]]}})
             return
     _cleanup_prompt(tg, uid, state)
     if _anime_queue_task_finished(tg, uid, state):
@@ -3505,10 +3498,6 @@ def _bulk_parse_message_link(msg, tg):
     return int((resolved.get("result") or {}).get("id") or 0), int(match.group(4))
 
 
-def handle_group_message(msg, tg, admin_ids):
-    # Bulk mode fetches the inclusive range with Telegram forwardMessages.
-    # Avoid keeping a redundant live-capture copy of every source post.
-    return False
 
 
 def _bulk_range_report(state, first_id, last_id, forwarded_count, failed_count):

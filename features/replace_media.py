@@ -2,6 +2,7 @@
 import copy
 import secrets
 import threading
+from core import telegram_limits
 from dataclasses import dataclass, field
 
 ALLOWED = {"photo", "video", "audio", "animation", "document", "live_photo"}
@@ -70,10 +71,13 @@ class Batch:
     panel: int = 0
     timer: object = None
     busy: bool = False
+    cancelled: threading.Event = field(default_factory=threading.Event)
 
 
 def clear(uid):
     state = _STATES.pop(uid, None)
+    if state:
+        state.cancelled.set()
     if state and state.timer:
         state.timer.cancel()
 
@@ -83,13 +87,9 @@ def start(ui, uid, mid=None):
     state = Batch()
     _STATES[uid] = state
     title = "REPLACE MEDIA\n\nSend one photo to replace photos and change video covers in the same batch.\n\nFor other replacements, send a video, live photo, animation, audio file or document."
-    rows = [[ui.btn("Back", "root")]] if mid and ui.PAGE_PARENTS.get(uid) else None
-    if mid and not rows:
-        result = ui.tg("editMessageText", {"chat_id": uid, "message_id": mid,
-                     "text": title, "reply_markup": {"inline_keyboard": []}})
-    else:
-        result = (ui.edit(uid, mid, title, rows, uid=uid) if mid
-                  else ui.command_panel_send(uid, uid, title, rows))
+    rows = [[ui.btn("Back", "root")]] if mid else None
+    result = (ui.edit(uid, mid, title, rows, uid=uid) if mid
+              else ui.command_panel_send(uid, uid, title, rows))
     if not result.get("ok"):
         clear(uid)
 
@@ -191,11 +191,14 @@ def _apply(ui, uid, state):
             markup = payload.pop("reply_markup") or ui._lookup_source_keyboard(cid, mid)
             if markup:
                 payload["reply_markup"] = markup
-            result = ui.tg("editMessageMedia", payload)
+            result = telegram_limits.call(ui.tg, "editMessageMedia", payload,
+                                          cancel_event=telegram_limits.current_event() or state.cancelled)
             error = str(result.get("description") or "")
             if not result.get("ok") and "message is not modified" not in error.lower().replace("_", " "):
                 raise ValueError(error or "Telegram could not verify the edit.")
             state.posts.pop((cid, mid))
+        except telegram_limits.OperationCancelled:
+            return
         except Exception as exc:
             reason = str(exc)[:160] if isinstance(exc, ValueError) else "Could not verify this edit."
             failures.append(f"{cid}/{mid} — {reason}")
@@ -208,7 +211,7 @@ def _apply(ui, uid, state):
             ui.send(uid, "\n".join(failures[offset:offset + 15]))
     else:
         clear(uid)
-        ui.edit(uid, state.panel, "REPLACE MEDIA\n\nChoose another batch or return to the menu.",
+        ui.edit(uid, state.panel, "REPLACE MEDIA\n\nChoose another batch of posts to replace media or return to the menu.",
                 [[ui.btn("New Batch", "rm:new"), ui.btn("Back", "root")]], uid=uid)
         ui.send(uid, "✨ " + summary)
 

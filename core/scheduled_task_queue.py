@@ -36,7 +36,6 @@ def enqueue(db, task_key, task_type, payload, available_at=None):
     if due.tzinfo is None:
         due = due.replace(tzinfo=timezone.utc)
     due = due.astimezone(timezone.utc)
-    ensure_indexes(db)
     db[COLLECTION].update_one(
         {"task_key": str(task_key)},
         {"$setOnInsert": {

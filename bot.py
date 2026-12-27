@@ -1,15 +1,3 @@
-# ---------------------------------------------------------------------------
-# Strict Rule-
-# "agar Future me koi koi new feature add hoga ya old features update hoge unka
-# name change hoga ya kuch bhi toh uske le new Premium Emojis use karna jo bhi
-# Features Button add krega usme Or vo Premium Emoji Uss button/text/feature ke
-# hisab se 100% Logically Match hona chahiye or 100% Working honi chahiye kahi
-# bhi Codes leak hokar visible nahi hone chahiye.
-# Har Text/Button/Feature se related Premium Emoji pehle find karo, phir usme se
-# sabse best aur 100% logically matching Premium Emoji select karo.
-# Hamesha sirf Premium Emojis hi use honge; UI me kahin bhi Normal Emojis use nahi
-# kiye jayenge."
-# ---------------------------------------------------------------------------
 import os
 import sys
 from ui import formatting as ui_format, preview as preview_ui
@@ -73,7 +61,7 @@ app = Flask(__name__)
 # never add normal UI emojis. Any new option, feature, button, pack or text must
 # use a logical Premium Emoji and the established Main-Heading/Small-Caps font rules.
 # Existing behavior must remain working; UI-only configuration should stay code-side
-# wherever practical to minimize unnecessary Render/Supabase load.
+# wherever practical to minimize unnecessary Render/MongoDB load.
 # ---------------------------------------------------------------------------
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 # This repository runs one Post bot against the PostBot MongoDB database.
@@ -85,7 +73,7 @@ WEBHOOK_SECRET_TOKEN = os.environ.get("WEBHOOK_SECRET_TOKEN", "").strip()
 REQUIRE_WEBHOOK_SECRET = os.environ.get("REQUIRE_WEBHOOK_SECRET", "true").lower() in {"1", "true", "yes", "on"}
 WEBHOOK_URL = (os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or (("https://" + os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()) if os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip() else "")).strip().rstrip("/")
 
-DEFAULT_NON_USER_MESSAGE = '⛔ Aᴄᴄᴇss Nᴏᴛ Aᴠᴀɪʟᴀʙʟᴇ.\nPʟᴇᴀsᴇ Cᴏɴᴛᴀᴄᴛ Tʜᴇ Dᴇᴠᴇʟᴏᴘᴇʀ.\n~ Lexi'
+DEFAULT_NON_USER_MESSAGE = 'Access is unavailable.\nPlease contact the developer.\n~ Lexi'
 
 
 def _owner_ids():
@@ -110,8 +98,6 @@ print(f"OWNER IDS: loaded {len(OWNER_IDS)} configured owner(s)", flush=True)
 # Internal compatibility alias: application features still use this set for
 # permission checks, but it is populated exclusively from OWNER_ID.
 ADMIN_IDS = OWNER_IDS
-PAGE_PARENTS = {}
-DIRECT_PAGES = {}
 
 
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
@@ -170,8 +156,6 @@ STATE_LOCK = threading.RLock()
 SESSIONS = {}
 ACTIVE_PANELS = {}
 ACTIVE_CHAT_PANELS = {}
-TITLE_EMOJI_PANELS = {}
-TITLE_EMOJI_PANELS_LOCK = threading.RLock()
 BUILDER_PREVIEWS = {}
 BUILDER_PREVIEWS_LOCK = threading.RLock()
 # Bot prompts/results in admin private chats are transient: remove them on the
@@ -207,6 +191,7 @@ UPDATE_USER_LOCKS_LOCK = threading.RLock()
 # One active workflow generation per admin. A new slash command fences off
 # every older queued/running update for that user.
 PROCESS_GENERATIONS = {}
+ACTIVE_OPERATIONS = {}
 PROCESS_GENERATIONS_LOCK = threading.RLock()
 PROCESS_CANCEL_FENCES_COLLECTION = "process_cancel_fences"
 
@@ -254,6 +239,9 @@ def _prepare_queued_update(update):
     with PROCESS_GENERATIONS_LOCK:
         key = str(uid)
         if is_new_command:
+            event = ACTIVE_OPERATIONS.get(uid)
+            if event is not None:
+                event.set()
             PROCESS_GENERATIONS[key] = int(PROCESS_GENERATIONS.get(key, 0)) + 1
             if supabase and message_id:
                 supabase.db[PROCESS_CANCEL_FENCES_COLLECTION].update_one(
@@ -270,9 +258,7 @@ POLL_CONFLICT_BACKOFF = 8.0
 DRAFT_CACHE = {}
 EDIT_DRAFTS = {}
 EDIT_DRAFTS_LOCK = threading.RLock()
-EMOJI_LOOKUP_CACHE = {}
 DRAFT_CACHE_TTL = 120.0
-EMOJI_LOOKUP_CACHE_TTL = 120.0
 DRAFT_LOCK = threading.RLock()
 
 # Event-driven task runner: sleeps until the next due task, never polls on a timer.
@@ -312,18 +298,14 @@ def _set_session(uid, data):
 
 def _clear_session(uid):
     with STATE_LOCK:
-        SESSIONS.pop(str(uid), None)
-
-
-def _confirm_panel(uid, chat_id, text, continue_text, continue_callback, cancel_callback, pending):
-    state = _session(uid)
-    state["confirm_pending"] = copy.deepcopy(pending or {})
-    state["confirm_return"] = str(cancel_callback or "root")
-    _set_session(uid, state)
-    return panel_send(uid, chat_id, text, [
-        [btn(str(continue_text), str(continue_callback), style="success")],
-        [btn("Cancel", str(cancel_callback), style="danger")],
-    ])
+        previous = SESSIONS.pop(str(uid), None)
+    if (previous or {}).get("flow") == "auto_settings":
+        from features import auto
+        if auto._SETTINGS is not None:
+            try:
+                auto._SETTINGS.delete_one({"_id": f"auto_editor:{uid}"})
+            except Exception as exc:
+                print(f"AUTO EDITOR CLEANUP ERROR uid={uid}: {type(exc).__name__}", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -364,7 +346,7 @@ def _content_tg(method, payload):
     previous = getattr(TG_LOCAL, "content", False)
     TG_LOCAL.content = True
     try:
-        return tg(method, payload)
+        return telegram_limits.call(tg, method, payload)
     finally:
         TG_LOCAL.content = previous
 
@@ -405,11 +387,8 @@ def _retire_after_reply(uid, reply_id, pending, panel):
     old = _forget_panel(uid)
     if old:
         old_ids.append(old)
-    PAGE_PARENTS.pop(uid, None)
-    DIRECT_PAGES.pop(uid, None)
     if panel:
         _remember_panel(uid, uid, reply_id)
-        DIRECT_PAGES[uid] = pending.get("page")
     if pending.get("dismiss_keyboard") and PICKER_ANCHORS.get(uid) != reply_id:
         _dismiss_native_reply_keyboard(uid)
     _builder_preview_clear(uid)
@@ -529,7 +508,7 @@ def tg(method, payload=None):
     inline = markup.get("inline_keyboard") if isinstance(markup, dict) else None
     is_page = bool(inline)
     if (ui and feature and method == "editMessageReplyMarkup" and mid == panel_id and not is_page):
-        payload["reply_markup"] = kb([[btn("Back", PAGE_PARENTS.get(cid, "ui:exit"))]])
+        payload["reply_markup"] = kb([[btn("Back", "root")]])
         markup = payload["reply_markup"]
         inline = markup["inline_keyboard"]
         is_page = True
@@ -560,17 +539,16 @@ def tg(method, payload=None):
     if isinstance(markup, dict):
         markup = copy.deepcopy(markup)
         if ui and is_page and feature and method in {"sendMessage", "editMessageText", "editMessageReplyMarkup"}:
-            parent = PAGE_PARENTS.get(cid) or "ui:exit"
-            direct = bool((getattr(TG_LOCAL, "opening_feature", False) and not PAGE_PARENTS.get(cid))
-                          or (DIRECT_PAGES.get(cid) == "ONGOINGSETTINGS" and
-                              _page_key(payload.get("text")) == "ONGOINGSETTINGS"))
-            markup["inline_keyboard"] = ui_format.with_back(inline, parent, direct)
+            direct = fresh or getattr(TG_LOCAL, "opening_feature", False) or (
+                getattr(TG_LOCAL, "direct_page", None) == "ONGOINGSETTINGS" and
+                _page_key(payload.get("text")) == "ONGOINGSETTINGS")
+            markup["inline_keyboard"] = ui_format.with_back(inline, direct=direct)
         for kind in ("inline_keyboard", "keyboard"):
             for row in markup.get(kind) or []:
                 for idx, item in enumerate(row):
                     if isinstance(item, str):
                         if ui or kind == "keyboard":
-                            row[idx] = ui_format.button_label(item, _fontpost_small_caps_label)
+                            row[idx] = ui_format.button_label(item, ui_format.small_caps)
                     elif isinstance(item, dict):
                         preserve = item.pop("_preserve_button_content", False)
                         preserve = item.pop("_user_button_text", False) or preserve or "url" in item or "copy_text" in item
@@ -579,7 +557,16 @@ def tg(method, payload=None):
                             if isinstance(request, dict) and "chat_is_channel" in request:
                                 item["text"] = destination_picker.LABELS[request["chat_is_channel"]]
                             else:
-                                item["text"] = ui_format.button_label(item["text"], _fontpost_small_caps_label)
+                                item["text"] = ui_format.button_label(item["text"], ui_format.small_caps)
+        if ui and is_page and not task and not getattr(TG_LOCAL, "content", False):
+            page = getattr(TG_LOCAL, "direct_page", None)
+            scope = next((tag for tag, title in DIRECT_ROUTES.items() if page == title), None)
+            if scope:
+                for row in markup["inline_keyboard"]:
+                    for button in row:
+                        action = button.get("callback_data", "")
+                        if action and (scope == "s" or not action.startswith("as:")) and len(action.encode()) <= 62:
+                            button["callback_data"] = scope + "/" + action
         payload["reply_markup"] = markup
     # Only a successful page transition retires the previous page's messages.
     switching = ui and not task and method == "editMessageText" and is_page and mid == panel_id
@@ -599,8 +586,6 @@ def tg(method, payload=None):
     if ui and method in {"sendMessage", "sendDocument", "editMessageText"} and result.get("ok"):
         sent = int((result.get("result") or {}).get("message_id") or mid or 0)
         if sent and fresh and (method.startswith("send") or pending.get("continuation")):
-            if is_page:
-                pending["page"] = _page_key(payload.get("text"))
             _retire_after_reply(cid, sent, pending, is_page and not task)
         if sent and picker:
             _retire_picker(cid, sent)
@@ -771,49 +756,13 @@ def _telegram_request(method, payload):
                 time.sleep(0.35 * (attempt + 1))
     if owner_action and owner_action_state:
         _owner_processing_set_action("typing")
-    return {"ok": False, "description": type(last_error).__name__ if last_error else "Telegram request failed"}
+    return {"ok": False, "uncertain": bool(last_error),
+            "description": type(last_error).__name__ if last_error else "Telegram request failed"}
 
 
 def answer(cq_id, text="", alert=False):
     if cq_id:
         tg("answerCallbackQuery", {"callback_query_id": cq_id, "text": text, "show_alert": alert})
-
-
-def _fontpost_normalize_keyboard(rows):
-    """Convert every UI button to Premium-only icon presentation."""
-    out = []
-    emoji_re = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
-    for row in (rows or []):
-        nr = []
-        for item in (row or []):
-            b = dict(item or {})
-            suppress_icon = bool(b.pop("_suppress_premium_icon", False))
-            # Keep this private marker through keyboard normalization; kb() consumes it.
-            preserve_content = bool(b.get("_preserve_button_content", False))
-            original = str(b.get("text") or "")
-            if original:
-                icon = str(b.get("icon_custom_emoji_id") or "")
-                if suppress_icon:
-                    icon = ""
-                    b.pop("icon_custom_emoji_id", None)
-                elif preserve_content:
-                    # This is saved user-authored button content. Keep exactly
-                    # what the user entered; only an explicitly stored Premium
-                    # Emoji icon is allowed to be attached.
-                    pass
-                elif not icon:
-                    icon = _button_semantic_emoji_id(original)
-                # UI buttons use native Premium icons. User-authored Post Button
-                # labels are explicitly exempt so their text/emoji is untouched.
-                if not preserve_content and not suppress_icon:
-                    b["text"] = emoji_re.sub("", original).strip()
-                else:
-                    b["text"] = original
-                if icon and str(icon).isdigit():
-                    b["icon_custom_emoji_id"] = icon
-            nr.append(b)
-        out.append(nr)
-    return out
 
 
 def kb(rows):
@@ -837,7 +786,7 @@ def kb(rows):
                     action_style = _action_style(button.get("text"))
                     if action_style:
                         button["style"] = action_style
-                    button["text"] = ui_format.button_label(button.get("text"), _fontpost_small_caps_label)
+                    button["text"] = ui_format.button_label(button.get("text"), ui_format.small_caps)
             out_row.append(button)
         normalized.append(out_row)
     return {"inline_keyboard": normalized}
@@ -856,173 +805,6 @@ def _font_button_label(style_label, style_id):
         name = value
     return font_convert(name, str(style_id))
 
-def _button_emoji_key(callback):
-    if not callback:
-        return ""
-    # Only static/admin-panel callbacks are configurable. Dynamic post/user
-    # callbacks are intentionally excluded so the setting stays small and safe.
-    value = str(callback)
-    if ":" in value:
-        return ""
-    return value
-
-
-def _button_semantic_emoji_id(label):
-    """Return the code-side Premium Emoji matching a UI action."""
-    raw = str(label or "").strip()
-    clean = re.sub(r"^\s*(?:[\U0001F000-\U0001FAFF]|[\u2600-\u27BF]|[\u2B00-\u2BFF]|[\uFE0F]|[\u200D])+\s*", "", raw)
-    norm = re.sub(r"[^a-z0-9]+", " ", clean.lower()).strip()
-    if raw == "✨":
-        return "5472164874886846699"
-    if raw == "🗑":
-        return "5465665476971471368"
-    exact = {
-        "add user": "5226945370684140473",
-        "add by telegram id": "5226945370684140473",
-        "add button": "5226945370684140473",
-        "new row": "5226945370684140473",
-        "add pack": "5226945370684140473",
-        "active users": "5427009714745517609",
-        "blocked users": "5465665476971471368",
-        "back": "5469735272017043817",
-        "cancel": "5465665476971471368",
-        "remove pack": "5465665476971471368",
-        "remove premium emoji": "5465665476971471368",
-        "permanently remove": "5465665476971471368",
-        "yes permanently remove": "5920052658743283381",
-        "remove media": "5465665476971471368",
-        "delete draft": "5465665476971471368",
-        "delete row": "5465665476971471368",
-        "previous": "5469770542288478598",
-        "next": "5357080225463149588",
-        "activity": "5197269100878907942",
-        "drafts": "5431721976769027887",
-        "open user": "5870994129244131212",
-        "try again": "5375338737028841420",
-        "open emojis": "5897501460509234625",
-        "change font": "6107391568757397054",
-        "same font": "6107391568757397054",
-        "buttons": "6181690847961027504",
-        "button colour": "5431456208487716895",
-        "channel/group": "5264733042710181045",
-        "user": "5870994129244131212",
-        "publish": "5445284980978621387",
-        "preview": "5228686859663585439",
-        "name": "5210683855702354045",
-        "title": "5334882760735598374",
-        "post title": "5334882760735598374",
-        "font": "6124975405385391463",
-        "post": "5877700484453634587",
-        "emojis": "5897501460509234625",
-        "users": "5886412370347036129",
-        "non-user message": "5929331428780151040",
-        "move row up": "5469770542288478598",
-        "move row down": "5357080225463149588",
-        "new post": "5271769436091595473",
-        "font": "6124975405385391463",
-        "post": "5877700484453634587",
-        "emojis": "5897501460509234625",
-        "users": "5886412370347036129",
-        "non-user message": "5929331428780151040",
-        "name": "5210683855702354045",
-        "post title": "5210683855702354045",
-        "buttons": "6181690847961027504",
-        "destination": "5350460637182993292",
-        "preview": "5228686859663585439",
-        "publish": "5271769436091595473",
-        "delete draft": "5465665476971471368",
-        "remove media": "5465665476971471368",
-        "button colour": "5431456208487716895",
-        "channel/group": "5469903029144657419",
-        "user": "5870994129244131212",
-        "same font": "6107391568757397054",
-        "open user": "5870994129244131212",
-        "try again": "5469770542288478598",
-        "open emojis": "5897501460509234625",
-        "remove": "5465665476971471368",
-        "cancel": "5465665476971471368",
-        "normal": "6181690847961027504",
-        "styled": "5431456208487716895",
-        "post style": "5431456208487716895",
-        "button style": "5431456208487716895",
-        "text": "5395444784611480792",
-        "link": "5375129357373165375",
-        "copy": "5377844313575150051",
-        "row": "6181690847961027504",
-        "button row": "6181690847961027504",
-        "no colour": "5240241223632954241",
-        "green": "5206607081334906820",
-        "blue": "5879785854284599288",
-        "red": "5210952531676504517",
-    }
-    if norm in exact:
-        return exact[norm]
-    if norm.startswith(("edit button", "edit ")):
-        return "5210683855702354045"
-    if norm.startswith("remove") or norm.startswith("delete"):
-        return "5465665476971471368"
-    # Semantic keyword fallbacks: never use the generic sparkle for an unrelated action.
-    if norm.startswith(("add ", "new ", "create ")):
-        return "5397916757333654639"
-    if norm in {"save", "confirm", "continue", "yes", "done"}:
-        return "5920052658743283381"
-    if norm in {"preview", "view"}:
-        return "5228686859663585439"
-    if norm in {"publish", "deliver", "delivery"}:
-        return "5445284980978621387"
-    if norm in {"media", "photo", "video", "animation", "audio", "voice", "document"}:
-        return "5375074927252621134"
-    if norm in {"destination", "location"}:
-        return "5350460637182993292"
-    if "channel" in norm or "group" in norm:
-        return "5264733042710181045"
-    if "user" in norm or "profile" in norm:
-        return "5870994129244131212"
-    if "emoji" in norm:
-        return "5897501460509234625"
-    if "font" in norm:
-        return "6124975405385391463"
-    if "post" in norm:
-        return "5877700484453634587"
-    if "button" in norm or "row" in norm:
-        return "6181690847961027504"
-    if "style" in norm or "colour" in norm or "color" in norm:
-        return "5431456208487716895"
-    if "link" in norm:
-        return "5375129357373165375"
-    if "copy" in norm:
-        return "5377844313575150051"
-    if "text" in norm or "name" in norm or "title" in norm or "edit" in norm:
-        return "5395444784611480792"
-    if "next" in norm or "forward" in norm:
-        return "5357080225463149588"
-    if "previous" in norm:
-        return "5469770542288478598"
-    # Final fallback is still Premium-only, but is reserved for truly unknown labels.
-    return "6181690847961027504"
-
-
-def _post_callback_emoji(callback):
-    data = str(callback or "")
-    mapping = {
-        "post_new":"5397916757333654639","post_drafts":"5431721976769027887",
-        "p_open":"5424818078833715060","p_name":"5395444784611480792",
-        "p_title":"5395444784611480792","p_media":"5843506780931363129",
-        "p_buttons":"5395444784611480792","p_emojis":"5874948844935974490",
-        "p_dest":"5271604874419647061","p_preview":"5960714428394507968",
-        "p_publish":"5424818078833715060","p_delete":"5879896690210639947","p_media_remove":"5879896690210639947",
-        "p_btn_add":"5397916757333654639","p_btn_edit":"5395444784611480792",
-        "p_btn_emoji":"5874948844935974490","p_btn_del":"5879896690210639947",
-        "p_color":"5925001822572908226",
-        "p_color_pick":"5925001822572908226","p_dest_type":"5271604874419647061",
-        "p_title_emojis":"5874948844935974490","p_title_emojipack":"5874948844935974490",
-        "p_be_pick":"5874948844935974490","p_be_set":"5874948844935974490",
-        "p_be_clear":"5879896690210639947","p_color_set":"5925001822572908226",
-    }
-    for prefix, emoji_id in mapping.items():
-        if data == prefix or data.startswith(prefix + ":"):
-            return emoji_id
-    return ""
 
 def _action_style(text):
     value = re.sub(r"\s+", " ", str(text or "")).strip().lower()
@@ -1035,26 +817,6 @@ def _action_style(text):
         return "success"
     return None
 
-def _fontpost_small_caps_label(value):
-    # Translate BOTH uppercase and lowercase ASCII letters. Previously the
-    # mapping only converted lowercase, so labels authored as FONT / POST /
-    # ACCESS (including /admin panel buttons) remained ordinary capitals.
-    small = {
-        "a":"ᴀ","b":"ʙ","c":"ᴄ","d":"ᴅ","e":"ᴇ","f":"ғ","g":"ɢ",
-        "h":"ʜ","i":"ɪ","j":"ᴊ","k":"ᴋ","l":"ʟ","m":"ᴍ","n":"ɴ",
-        "o":"ᴏ","p":"ᴘ","q":"ǫ","r":"ʀ","s":"ꜱ","t":"ᴛ","u":"ᴜ",
-        "v":"ᴠ","w":"ᴡ","x":"ˣ","y":"ʏ","z":"ᴢ",
-    }
-    table = str.maketrans({**small, **{k.upper(): v for k, v in small.items()}})
-    return re.sub(r"[A-Za-z]+", lambda m: m.group(0).translate(table), str(value or ""))
-
-
-_SMALL_CAPS_CONTROL_TRANSLATION = str.maketrans({
-    "ᴀ":"a","ʙ":"b","ᴄ":"c","ᴅ":"d","ᴇ":"e","ғ":"f","ɢ":"g","ʜ":"h",
-    "ɪ":"i","ᴊ":"j","ᴋ":"k","ʟ":"l","ᴍ":"m","ɴ":"n","ᴏ":"o","ᴘ":"p",
-    "ǫ":"q","ʀ":"r","ꜱ":"s","ᴛ":"t","ᴜ":"u","ᴠ":"v","ᴡ":"w","ˣ":"x",
-    "ʏ":"y","ᴢ":"z",
-})
 _SMALL_CAPS_CONTROL_WORDS = {
     "cancel","confirm","back","done","stop","start","next process","batch","multiple","one by one",
     "range","default","480p","720p","1080p","4k","4k uhd","none","yes","no",
@@ -1065,7 +827,7 @@ _SMALL_CAPS_CONTROL_WORDS = {
 def _fontpost_normalize_control_text(value):
     """Decode only known Small Caps control labels; leave arbitrary user text intact."""
     raw = str(value or "")
-    normalized = raw.translate(_SMALL_CAPS_CONTROL_TRANSLATION).strip().casefold()
+    normalized = raw.translate(ui_format.SMALL).strip().casefold()
     return normalized if normalized in _SMALL_CAPS_CONTROL_WORDS else raw
 
 
@@ -1078,11 +840,11 @@ def btn(text, callback=None, url=None, style=None, emoji_key=None, copy_text=Non
     action_label = re.sub(r"^(?:✚|❮❮)\s*", "", raw_label).strip()
     if re.match(r"^add(?:\s|$)", action_label, re.I):
         raw_label = "✚ " + action_label
-    elif re.search(r"\bback\b", action_label, re.I):
+    elif re.match(r"^(?:go\s+)?back\b", action_label, re.I):
         raw_label = "❮❮ " + action_label
     # Resolve style before Small Caps conversion.
     resolved_style = _action_style(raw_label) or style
-    label = ui_format.button_label(raw_label, _fontpost_small_caps_label)
+    label = ui_format.button_label(raw_label, ui_format.small_caps)
     x = {"text": label or "—"}
     if callback is not None: x["callback_data"] = str(callback)
     elif url is not None: x["url"] = str(url)
@@ -1090,96 +852,6 @@ def btn(text, callback=None, url=None, style=None, emoji_key=None, copy_text=Non
     elif web_app is not None: x["web_app"] = {"url": str(web_app)}
     if resolved_style: x["style"] = resolved_style
     return x
-
-def _title_emoji_panel_get(uid):
-    with TITLE_EMOJI_PANELS_LOCK:
-        value = TITLE_EMOJI_PANELS.get(int(uid or 0))
-        return int(value) if value else None
-
-def _title_emoji_panel_clear(uid, chat_id=None):
-    # Emoji browsing is rendered inside the active panel now. Clearing this
-    # marker must never delete a Telegram message; /start is the only
-    # operation allowed to replace the persistent panel.
-    with TITLE_EMOJI_PANELS_LOCK:
-        return TITLE_EMOJI_PANELS.pop(int(uid or 0), None)
-
-def _title_emoji_panel_store(uid, mid):
-    with TITLE_EMOJI_PANELS_LOCK:
-        old = TITLE_EMOJI_PANELS.get(int(uid or 0))
-        TITLE_EMOJI_PANELS[int(uid or 0)] = int(mid or 0)
-    return int(old or 0)
-
-def _title_emoji_panel_text():
-    packs,_ = _normalize_emoji_pack_records(_emoji_packs())
-    return ('<tg-emoji emoji-id="5897501460509234625">⭐️</tg-emoji> EMOJIS\n'
-            '━━━━━━━━━━━━━━━━━━\n\n'
-            f'Iᴍᴘᴏʀᴛᴇᴅ ᴘᴀᴄᴋs: <code>{len(packs)}</code>\n\n'
-            + EMOJI_PACK_INSTRUCTIONS
-            + "\n\n" + EMOJI_OWNER_LINE)
-
-def _open_emoji_picker_above_current(uid, chat_id, d, current_text, keyboard):
-    # Render the picker in-place. The old implementation briefly created a
-    # second message and then restored the first one, violating panel identity.
-    return title_emoji_panel(uid, chat_id, d)
-
-
-def title_emoji_panel(uid, chat_id, d):
-    # The emoji pack picker is another page of the same persistent panel.
-    # Never send a second panel or delete the active Builder message.
-    _title_emoji_panel_clear(uid, chat_id)
-    packs, _ = _normalize_emoji_pack_records(_emoji_packs())
-    rows = []
-    for slug, pack in packs.items():
-        if not isinstance(pack, dict):
-            continue
-        items = pack.get("emojis") or []
-        first = items[0] if items and isinstance(items[0], dict) else {}
-        emoji_id = str(first.get("custom_emoji_id") or "")
-        title = _emoji_pack_display_name(pack, slug)[:45]
-        rows.append([btn(title, f"p_title_emojipack:{d['id']}:{_emoji_pack_callback_key(slug)}:1", emoji_key=emoji_id or None)])
-    active = _active_panel_for_chat(chat_id)
-    mid = int(active[1]) if active and int(active[0]) == int(uid) else 0
-    if not mid:
-        print(f"TITLE EMOJI PICKER: no active panel uid={uid} chat={chat_id}; refusing to create replacement panel", flush=True)
-        return {"ok": False, "description": "Active panel is unavailable; use /start to open a fresh panel."}
-    result = edit(chat_id, mid, _title_emoji_panel_text(), rows, uid=uid)
-    if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
-        _title_emoji_panel_store(uid, mid)
-    return result
-
-def title_emoji_pack_detail(uid, chat_id, d, slug, pack, page=1):
-    items = [item for item in (pack.get("emojis") or []) if isinstance(item, dict) and item.get("custom_emoji_id")]
-    per_page = 95
-    total_pages = max(1, (len(items) + per_page - 1) // per_page)
-    try:
-        page = int(page or 1)
-    except (TypeError, ValueError):
-        page = 1
-    page = max(1, min(page, total_pages))
-    start = (page - 1) * per_page
-    visible = items[start:start + per_page]
-    key = _emoji_pack_callback_key(slug)
-    rows, row = [], []
-    for item in visible:
-        emoji_id = str(item.get("custom_emoji_id"))
-        row.append(btn("⠀", copy_text="{"+emoji_id+"}", emoji_key=emoji_id))
-        if len(row) == 5:
-            rows.append(row); row = []
-    if row:
-        rows.append(row)
-    nav = []
-    if page > 1:
-        nav.append(btn("Previous", f"p_title_emojipack:{d['id']}:{key}:{page-1}"))
-    if page < total_pages:
-        nav.append(btn("Next", f"p_title_emojipack:{d['id']}:{key}:{page+1}"))
-    if nav:
-        rows.append(nav)
-    rows.append([btn("Back", f"p_title_emojis:{d['id']}")])
-    text = _emoji_pack_display_html(pack, slug) + "\n\n" + EMOJI_PACK_INSTRUCTIONS + f"\n\nPᴀɢᴇ {page}/{total_pages}"
-    mid = _title_emoji_panel_get(uid)
-    if not mid:
-        return title_emoji_panel(uid, chat_id, d)
-    return edit(chat_id, mid, text, rows, uid=None)
 
 def _private_transient_cleanup_snapshot(chat_id, uid=None, keep_ids=None):
     """Atomically detach stale IDs before new prompts can be registered."""
@@ -1377,7 +1049,7 @@ COMMAND_PANEL_IDS_MEMORY = {}
 COMMAND_PANEL_IDS_MEMORY_LOCK = threading.RLock()
 
 def _command_panel_ids_load(chat_id):
-    """Load all tracked command-panel IDs, using Supabase only on a cold process/chat."""
+    """Load all tracked command-panel IDs, using MongoDB only on a cold process/chat."""
     chat_id = int(chat_id)
     with COMMAND_PANEL_IDS_MEMORY_LOCK:
         cached = COMMAND_PANEL_IDS_MEMORY.get(chat_id)
@@ -1447,6 +1119,9 @@ def _command_panel_ids_save(chat_id, ids):
         [{"chat_id": cid, "message_id": mid} for cid, mid in clean],
     )
 
+_IDLE_QUEUES = set()
+
+
 def _task_panels(uid):
     """Protect queued reports during command cleanup, including after a restart."""
     protected = set()
@@ -1463,10 +1138,19 @@ def _task_panels(uid):
             items = getattr(module, "_QUEUE_ITEMS_COLLECTION", None)
             if items is None:
                 continue
+            key = (uid, items)
+            if uid in module._STATES or uid in getattr(module, "_TASK_QUEUE_RUNNING", ()):
+                _IDLE_QUEUES.discard(key)
+            elif key in _IDLE_QUEUES:
+                continue
+            found = False
             for row in items.find({"uid": int(uid)}, {"task." + field: 1}):
+                found = True
                 mid = (row.get("task") or {}).get(field) or row.get("task." + field)
                 if mid:
                     protected.add(int(mid))
+            if not found and uid not in module._STATES:
+                _IDLE_QUEUES.add(key)
     except Exception:
         # A storage outage is not evidence that a task has finished.
         protected.update(mid for cid, mid in _command_panel_ids_load(uid) if cid == uid)
@@ -1538,9 +1222,6 @@ def command_panel_send(uid, chat_id, text, keyboard=None, *, direct=True):
     if result.get("ok") and result.get("result", {}).get("message_id"):
         new_mid = int(result["result"]["message_id"])
         _remember_panel(uid, chat_id, new_mid)
-        if direct:
-            PAGE_PARENTS.pop(chat_id, None)
-            DIRECT_PAGES[chat_id] = _page_key(text)
         if pending and pending["uid"] == uid:
             TG_LOCAL.pending_command = None
             TG_LOCAL.retired_command = (uid, pending.get("command_mid"))
@@ -1575,11 +1256,15 @@ def command_panel_clear(uid, chat_id):
     _cleanup_private_transient_messages(chat_id, uid)
 
 
+DIRECT_ROUTES = {"p": "POST", "s": "BOTSETTINGS", "f": "FONT", "o": "ONGOINGSETTINGS",
+                 "u": "USERS", "r": "REPLACEMEDIA"}
+
+
 def _page_key(text):
     first = str(text).strip().split("\n", 1)[0]
     plain = _fontpost_render_ui_text(re.sub(r"<[^>]+>", "", first)).translate(ui_format.SMALL)
     key = re.sub(r"[^A-Z0-9]", "", plain.upper())
-    return "BOTSETTINGS" if key == "SETTINGS" and "✰ ɴᴀᴍᴇ:" in str(text) else key
+    return "BOTSETTINGS" if key == "SETTINGS" and "Name:" in str(text) else key
 
 
 def _feature_panel_call(feature, method_name, *args):
@@ -1591,6 +1276,9 @@ def _feature_panel_call(feature, method_name, *args):
     title = getattr(feature, "__name__", "").rsplit(".", 1)[-1].replace("_", " ").upper()
     owner = getattr(TG_LOCAL, "process_uid", None)
     generation = _process_generation(owner) if owner else None
+    if title in {"CHANGE", "ANIME"} and args and isinstance(args[0], dict):
+        actor = int((args[0].get("from") or {}).get("id") or 0)
+        _IDLE_QUEUES.discard((actor, getattr(feature, "_QUEUE_ITEMS_COLLECTION", None)))
 
     def check_worker():
         # A handler can hand its transport to a worker without thread-local update state.
@@ -1679,16 +1367,8 @@ def edit(chat_id, message_id, text, keyboard=None, uid=None, entities=None):
                 for row in keyboard for b in row)):
             return send(chat_id, text, **({"entities": entities} if entities else {}))
         key = _page_key(text)
-        parent = PAGE_PARENTS.get(chat_id)
-        root = key in {"MANAGEBOT", "PREMIUMPOSTS"}
-        direct = root or (DIRECT_PAGES.get(chat_id) == key and
-                          (key.endswith("SETTINGS") or key in {"POST", "FONT", "EDITPOST", "REPLACEMEDIA",
-                                                              "MTPROTOSETUP", "FILEBOTS", "USERS", "NONUSERMESSAGE"}) and
-                          not any(str(b.get("callback_data","")).startswith(("rm:back","rm:new")) or (key == "FONT" and b.get("callback_data") == "font") for row in keyboard for b in row))
-        if root:
-            PAGE_PARENTS.pop(chat_id, None)
-            DIRECT_PAGES.pop(chat_id, None)
-        fallback = parent or "root"
+        direct = key in {"MANAGEBOT", "PREMIUMPOSTS"} or key == getattr(TG_LOCAL, "direct_page", None)
+        fallback = "root"
         if not any(ui_format.is_back(b) for row in keyboard for b in row):
             fallback = next((b["callback_data"] for row in keyboard for b in row
                              if "cancel" in str(b.get("text") or "").translate(ui_format.SMALL).lower()
@@ -2106,66 +1786,49 @@ def _lookup_source_keyboard(chat_id, message_id):
     return rows[0]["reply_markup"]
 
 
-def _lookup_source_keyboards(chat_id, first_id, last_id):
-    """Bulk-load saved keyboards in bounded batches to avoid per-message DB calls."""
-    if not supabase or int(last_id) < int(first_id):
-        return {}
-    found = {}
-    first_id, last_id = int(first_id), int(last_id)
-    for offset in range(first_id, last_id + 1, 200):
-        keys = [_source_keyboard_key(chat_id, mid) for mid in range(offset, min(last_id + 1, offset + 200))]
-        rows = supabase.table("bot_source_keyboards").select("key,reply_markup").in_("key", keys).execute().data or []
-        for row in rows:
-            markup = row.get("reply_markup")
-            if isinstance(markup, dict) and markup.get("inline_keyboard"):
-                try:
-                    found[int(str(row.get("key") or "").rsplit(":", 1)[1])] = markup
-                except (TypeError, ValueError, IndexError):
-                    continue
-    return found
 
 
-_START_PANEL = "Manage Bot\n\n<i>✰ ɴᴀᴍᴇ: {bot_mention}</i>\n\n<i>Start Using Bot Features Using the Buttons Below.</i>"
+_START_PANEL = "Manage Bot\n\n<i>Name: {bot_mention}</i>\n\n<i>Choose a feature to build, edit or publish a Telegram post.</i>"
 _PROFILE_PAGES = {"admin_root", "user_root", "settings_root"}
 
 
 def _is_profile_panel(text):
-    return str(text).startswith(("<u><b>Mᴀɴᴀɢᴇ ʙᴏᴛ</b></u>\n\n<i>✰ ɴᴀᴍᴇ:",
-                                 "<u><b>Sᴇᴛᴛɪɴɢs</b></u>\n\n<i>✰ ɴᴀᴍᴇ:"))
+    return str(text).startswith(("<u><b>Mᴀɴᴀɢᴇ ʙᴏᴛ</b></u>\n\n<i>Name:",
+                                 "<u><b>Sᴇᴛᴛɪɴɢs</b></u>\n\n<i>Name:"))
 
 
 PAGE_TEXT_DEFINITIONS = {
     "admin_root": ("ADMIN", _START_PANEL, []),
     "user_root": ("USER PANEL", _START_PANEL, []),
-    "settings_root": ("SETTINGS", "Settings\n\n<i>✰ ɴᴀᴍᴇ: {bot_mention}</i>\n\n<i>Configure Bot Settings Using the Buttons Below.</i>", []),
-    "nonuser_message": ("NON-USER MESSAGE", "<tg-emoji emoji-id=\"5929331428780151040\">🚫</tg-emoji> NON-USER MESSAGE\n\nCᴜʀʀᴇɴᴛ Mᴇssᴀɢᴇ:\n{Current Message}", ["Current Message"]),
-    "font_menu": ("FONT", "<tg-emoji emoji-id=\"6107391568757397054\">🔄</tg-emoji> FONT\n━━━━━━━━━━━━━━━━━━\n\n<tg-emoji emoji-id=\"5258477770735885832\">📄</tg-emoji> {Font Count} FONT STYLES\n\nSelect a font style to apply to the text you send next.", ["Font Count"]),
-    "font_prompt": ("FONT INPUT", "<tg-emoji emoji-id=\"6107391568757397054\">🔄</tg-emoji> FONT\n\nSᴇʟᴇᴄᴛᴇᴅ: {Selected Style}\n\nSend the text you want to format in the selected style.", ["Selected Style"]),
-    "font_result": ("FONT — RESULT", "<tg-emoji emoji-id=\"6107391568757397054\">🔄</tg-emoji> FONT RESULT\n━━━━━━━━━━━━━━━━━━\n\nChoose another style or send more text to format.", []),
-    "post_menu": ("POST", "<tg-emoji emoji-id=\"5424818078833715060\">✈️</tg-emoji> POST\n━━━━━━━━━━━━━━━━━━\n\nCreate a post, edit a saved draft, or preview it before publishing.", []),
-    "post_builder": ("BUILDER", "<tg-emoji emoji-id=\"5424818078833715060\">❤</tg-emoji> POST BUILDER\n\nNᴀᴍᴇ: {Post Name}\nDᴇsᴛɪɴᴀᴛɪᴏɴ: {Destination}\n\n<b>──────────────────────</b>", ["Post Name","Destination"]),
-    "drafts_menu": ("DRAFTS", "<tg-emoji emoji-id=\"5431721976769027887\">📂</tg-emoji> DRAFTS\n\nSaved drafts: {Draft Count}. Open a draft to continue editing your post.", ["Draft Count"]),
-    "media_menu": ("MEDIA", "<tg-emoji emoji-id=\"5843506780931363129\">🖼</tg-emoji> MEDIA\n\nCurrent media: {Media Type}\n\nSend a replacement file or remove the current media from this post.", ["Media Type"]),
-    "buttons_menu": ("BUTTONS", "<tg-emoji emoji-id=\"5395444784611480792\">🔘</tg-emoji> BUTTONS\n\nRows: {Button Rows} | Buttons: {Button Count}\n\nAdd, edit, arrange, or remove buttons.", ["Button Rows","Button Count"]),
-    "colour_menu": ("BUTTON STYLE", "<tg-emoji emoji-id=\"5925001822572908226\">🎨</tg-emoji> BUTTON STYLE\n\nSelect a button to change how it appears on the published post.", []),
-    "colour_picker": ("BUTTON STYLE", "<tg-emoji emoji-id=\"5925001822572908226\">🎨</tg-emoji> BUTTON STYLE\n\nBᴜᴛᴛᴏɴ: {Button Name}\nCᴜʀʀᴇɴᴛ: {Current Style}", ["Button Name","Current Style"]),
-    "destination_menu": ("DESTINATION", "<tg-emoji emoji-id=\"5271604874419647061\">📍</tg-emoji> DESTINATION\n━━━━━━━━━━━━━━━━━━\n\nTʏᴘᴇ: {Destination Type}\nID: {Destination ID}\n\nSet the Telegram destination ID.", ["Destination Type","Destination ID"]),
-    "preview": ("POST PREVIEW", "<tg-emoji emoji-id=\"5960714428394507968\">👁‍🗨</tg-emoji> POST PREVIEW\n━━━━━━━━━━━━━━━━━━", []),
-    "users_menu": ("USERS", "<tg-emoji emoji-id=\"5870772616305839506\">👥</tg-emoji> USERS\n━━━━━━━━━━━━━━━━━━\n\nManage authorised users, access, and saved drafts.", []),
-    "users_add_menu": ("ADD USER", "<tg-emoji emoji-id=\"5397916757333654639\">➕</tg-emoji> ADD USER\n━━━━━━━━━━━━━━━━━━\n\nEnter a numeric Telegram user ID to grant access to the bot.", []),
-    "users_add_id": ("ADD USER — ID", "<tg-emoji emoji-id=\"5397916757333654639\">➕</tg-emoji> ADD USER\n\nSend the numeric Telegram ID of the user who needs access.", []),
-    "users_list": ("USER LIST", "<tg-emoji emoji-id=\"5870994129244131212\">👤</tg-emoji> USER'S LIST\n━━━━━━━━━━━━━━━━━━\n\nAᴜᴛʜᴏʀɪᴢᴇᴅ ᴜsᴇʀs: {User Count}", ["User Count"]),
-    "user_details": ("USER DETAILS", "<tg-emoji emoji-id=\"5870994129244131212\">👤</tg-emoji> USER DETAILS\n━━━━━━━━━━━━━━━━━━\n\nNᴀᴍᴇ: {Name}\nUsᴇʀɴᴀᴍᴇ: {Username}\nTᴇʟᴇɢʀᴀᴍ ID: {Telegram ID}\nAᴅᴅᴇᴅ: {Added}\nSᴏᴜʀᴄᴇ: {Source}\nExᴘɪʀʏ: {Expiry}", ["Name","Username","Telegram ID","Added","Source","Expiry"]),
-    "user_drafts": ("USER DRAFTS", "<tg-emoji emoji-id=\"5431721976769027887\">📂</tg-emoji> USER DRAFTS\n━━━━━━━━━━━━━━━━━━\n\nDʀᴀғᴛs: {Draft Count}", ["Draft Count"]),
-    "user_remove_confirm": ("PERMANENT REMOVE", "<tg-emoji emoji-id=\"5445267414562389170\">🗑</tg-emoji> PERMANENT REMOVE\n━━━━━━━━━━━━━━━━━━\n\nRemove {Name} ({Telegram ID})? This permanently deletes access and saved drafts.", ["Name","Telegram ID"]),
-    "user_added": ("USER ADDED", "<tg-emoji emoji-id=\"6127296324107769784\">✅</tg-emoji> USER ADDED\n\n{Name}\n{Username}\nID: {Telegram ID}\n\nBᴏᴛ ᴀᴄᴄᴇss ɪs ɴᴏᴡ ᴀᴄᴛɪᴠᴇ.", ["Name","Username","Telegram ID"]),
-    "post_name_prompt": ("POST NAME", "<tg-emoji emoji-id=\"5395444784611480792\">✏️</tg-emoji> NAME\n\nCᴜʀʀᴇɴᴛ: {Post Name}\n\nSend a name to identify this post in your saved drafts.", ["Post Name"]),
-    "post_title_prompt": ("TITLE", "<tg-emoji emoji-id=\"5334882760735598374\">📝</tg-emoji> TITLE\n\nSend the title exactly as it should appear on the post.", []),
-    "button_add_prompt": ("ADD BUTTON", "<tg-emoji emoji-id=\"5397916757333654639\">➕</tg-emoji> ADD BUTTON\n\nFormat: <code>Button Text | URL</code>. Premium emoji codes are optional.", []),
-    "button_edit_prompt": ("EDIT BUTTON", "<tg-emoji emoji-id=\"5395444784611480792\">✏️</tg-emoji> EDIT BUTTON\n\nCᴜʀʀᴇɴᴛ: {Current Button}\n\nSend the new value.", ["Current Button"]),
-    "destination_prompt": ("DESTINATION", "<tg-emoji emoji-id=\"5271604874419647061\">📍</tg-emoji> DESTINATION\n\n{Prompt}", ["Prompt"]),
-    "users_state": ("USERS STATE", "{State Title}\n━━━━━━━━━━━━━━━━━━\n\nUѕᴇʀѕ: {User Count}{Empty State}", ["State Title","User Count","Empty State"]),
-    "duration_prompt": ("ACCESS DURATION", "<tg-emoji emoji-id=\"5877613700344450910\">⏲</tg-emoji> {Label}\n\nSend a duration such as 7D, or 0D for unlimited access.", ["Label"]),
+    "settings_root": ("SETTINGS", "Settings\n\n<i>Name: {bot_mention}</i>\n\n<i>Select a feature to review its defaults and delivery settings.</i>", []),
+    "nonuser_message": ("NON-USER MESSAGE", "NON-USER MESSAGE\n\nCurrent Message:\n{Current Message}\n\nEdit the reply shown to people who do not have access.", ["Current Message"]),
+    "font_menu": ("FONT", "FONT\n━━━━━━━━━━━━━━━━━━\n\n{Font Count} FONT STYLES\n\nSelect a font style to apply to the text you send next.", ["Font Count"]),
+    "font_prompt": ("FONT INPUT", "FONT\n\nSelected: {Selected Style}\n\nSend the text you want to format in the selected style.", ["Selected Style"]),
+    "font_result": ("FONT — RESULT", "FONT RESULT\n━━━━━━━━━━━━━━━━━━\n\nChoose another font style or send more text to format.", []),
+    "post_menu": ("POST", "POST\n━━━━━━━━━━━━━━━━━━\n\nCreate a post, edit a saved draft, or preview it before publishing.", []),
+    "post_builder": ("BUILDER", "POST BUILDER\n\nName: {Post Name}\nDestination: {Destination}\n\nReview the title, media and buttons before publishing this post.", ["Post Name","Destination"]),
+    "drafts_menu": ("DRAFTS", "DRAFTS\n\nSaved drafts: {Draft Count}. Open a draft to continue editing your post.", ["Draft Count"]),
+    "media_menu": ("MEDIA", "MEDIA\n\nCurrent media: {Media Type}\n\nSend a replacement file or remove the current media from this post.", ["Media Type"]),
+    "buttons_menu": ("BUTTONS", "BUTTONS\n\nRows: {Button Rows} | Buttons: {Button Count}\n\nAdd, edit, arrange, or remove buttons.", ["Button Rows","Button Count"]),
+    "colour_menu": ("BUTTON STYLE", "BUTTON STYLE\n\nSelect a button to change how it appears on the published post.", []),
+    "colour_picker": ("BUTTON STYLE", "BUTTON STYLE\n\nButton: {Button Name}\nCurrent: {Current Style}\n\nChoose how this button should appear on the published post.", ["Button Name","Current Style"]),
+    "destination_menu": ("DESTINATION", "DESTINATION\n━━━━━━━━━━━━━━━━━━\n\nType: {Destination Type}\nID: {Destination ID}\n\nSelect a channel or group, forward a post, or send its link or ID.", ["Destination Type","Destination ID"]),
+    "preview": ("POST PREVIEW", "POST PREVIEW\n\nReview the caption, media and buttons as they will appear in the post.", []),
+    "users_menu": ("USERS", "USERS\n━━━━━━━━━━━━━━━━━━\n\nManage authorized users, access, and saved drafts.", []),
+    "users_add_menu": ("ADD USER", "ADD USER\n━━━━━━━━━━━━━━━━━━\n\nEnter a numeric Telegram user ID to grant access to the bot.", []),
+    "users_add_id": ("ADD USER — ID", "ADD USER\n\nSend the numeric Telegram ID of the user who needs access.", []),
+    "users_list": ("USER LIST", "USER LIST\n━━━━━━━━━━━━━━━━━━\n\nAuthorized users: {User Count}\n\nSelect a user to check their access and saved drafts.", ["User Count"]),
+    "user_details": ("USER DETAILS", "USER DETAILS\n━━━━━━━━━━━━━━━━━━\n\nName: {Name}\nUsername: {Username}\nTelegram ID: {Telegram ID}\nAdded: {Added}\nSource: {Source}\nExpiry: {Expiry}", ["Name","Username","Telegram ID","Added","Source","Expiry"]),
+    "user_drafts": ("USER DRAFTS", "USER DRAFTS\n━━━━━━━━━━━━━━━━━━\n\nDrafts: {Draft Count}\n\nSelect a saved post to review its content and publishing destination.", ["Draft Count"]),
+    "user_remove_confirm": ("PERMANENT REMOVE", "PERMANENT REMOVE\n━━━━━━━━━━━━━━━━━━\n\nRemove {Name} ({Telegram ID})? This permanently deletes access and saved drafts.", ["Name","Telegram ID"]),
+    "user_added": ("USER ADDED", "USER ADDED\n\n{Name}\n{Username}\nID: {Telegram ID}\n\nThis user can now open the bot and work with their saved drafts.", ["Name","Username","Telegram ID"]),
+    "post_name_prompt": ("POST NAME", "NAME\n\nCurrent: {Post Name}\n\nSend a name to identify this post in your saved drafts.", ["Post Name"]),
+    "post_title_prompt": ("TITLE", "TITLE\n\nSend the title exactly as it should appear on the post.", []),
+    "button_add_prompt": ("ADD BUTTON", "ADD BUTTON\n\nFormat: <code>Button Text | URL</code>. Premium emoji codes are optional.", []),
+    "button_edit_prompt": ("EDIT BUTTON", "EDIT BUTTON\n\nCurrent: {Current Button}\n\nSend the replacement text for this button on the published post.", ["Current Button"]),
+    "destination_prompt": ("DESTINATION", "DESTINATION\n\n{Prompt}\n\nForward a post with its source visible, or send a chat link or ID.", ["Prompt"]),
+    "users_state": ("USERS STATE", "{State Title}\n━━━━━━━━━━━━━━━━━━\n\nUsers: {User Count}{Empty State}\n\nReview access permissions and saved drafts for these users.", ["State Title","User Count","Empty State"]),
+    "duration_prompt": ("ACCESS DURATION", "{Label}\n\nSend a duration such as 7D, or 0D for unlimited access.", ["Label"]),
 }
 
 
@@ -2343,113 +2006,7 @@ def _code(value):
     return f"<code>{_html_escape(value)}</code>"
 
 
-
-
 # ---------------------------------------------------------------------------
-# UI PRESENTATION RULE — PERMANENT:
-# Main headings and button labels stay in normal font; all supporting UI copy uses
-# the project's Small-Caps style. UI emoji glyphs are never sent as ordinary
-# Unicode emoji: known UI glyphs are rendered through Telegram Premium custom
-# emoji entities. Keep this presentation logic code-side to avoid unnecessary
-# Supabase/Render load while preserving existing feature behavior.
-# ---------------------------------------------------------------------------
-FONTPOST_SMALL_CAPS = str.maketrans(
-    "abcdefghijklmnopqrstuvwxyz",
-    "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ",
-)
-FONTPOST_UI_EMOJI = {
-    "⚡️":"5843553939672274145","❤️":"5449505950283078474","✨":"5472164874886846699",
-    "🔥":"5420315771991497307","🚀":"5445284980978621387","🎯":"5350460637182993292",
-    "🎉":"5436040291507247633","🏆":"5409008750893734809","💎":"5807465992363710697",
-    "👑":"5807868868886009920","💯":"5188208446461188962","✅":"5920052658743283381",
-    "❌":"5258226313285607065","❗️":"5274099962655816924","❓":"5436113877181941026",
-    "💡":"5422439311196834318","🔔":"5458603043203327669","📣":"5469903029144657419",
-    "📝":"5334882760735598374","✏️":"5395444784611480792","📂":"5431721976769027887",
-    "📁":"5875206779196935950","🔍":"5874960879434338403","📊":"5231200819986047254",
-    "📈":"5373001317042101552","📉":"5361748661640372834","💰":"5375296873982604963",
-    "💸":"5472030678633684592","🎁":"5199749070830197566","🌟":"5458799228719472718",
-    "⭐️":"5874948844935974490","🤝":"5357080225463149588","👍":"5469770542288478598",
-    "👎":"5472309400536358507","👏":"5471921242866981303","🙏":"5472189549473963781",
-    "😎":"5373141891321699086","🤩":"5373026167722876724","😂":"5370953476635368811",
-    "❤️‍🔥":"5449394813709327952","💀":"5370971163310693562","👀":"5424885441100782420",
-    "🎮":"5467583879948803288","📱":"5407025283456835913","💻":"5431376038628171216",
-    "🌈":"5427042798878610107","🌍":"5399898266265475100","☕️":"5359370246190801956",
-    "🍀":"5395325195542078574","🌸":"5440354006335495210","🌹":"5440911110838425969",
-    "🎂":"5370999492914976897","🍕":"5370980663778351052","🍔":"5372998546788194447",
-    "🍓":"5469963154391833732","🐶":"5283020991981693429","🐱":"5282816560128336499",
-    "🦋":"5445096582238181549","🦄":"5415696465945173620","🐼":"5280639613004685879",
-    "🦁":"5397972596203462916","🐯":"5364298326025970096","🐸":"5411083752673650595",
-    "🐵":"5465449362807070392","☀️":"5469947168523558652","🌧":"5283243028905994049",
-    "❄️":"5431895003821513760","🌩":"5282731554135615450","🚗":"5445085952194124000",
-    "✈️":"5361600266225326825","🏠":"5465226866321268133","🏢":"5264733042710181045",
-    "🏥":"5264827875588077689","🎵":"5188621441926438751","🎬":"5375464961822695044",
-    "🎨":"5431456208487716895","🎤":"5382360961313152917","🎸":"5465665777619204788",
-    "🏀":"5384088040677319401","⚽️":"5373101763442255191","🎓":"5375163339154399459",
-    "📚":"5373098009640836781","💙":"5449759615346548186","🧠":"5237799019329105246",
-    "🔐":"5472308992514464048","🔑":"5330115548900501467","👤":"5870994129244131212",
-    "👥":"5886412370347036129","⚙️":"5929331428780151040","🚫":"5929331428780151040",
-    "🔘":"6181690847961027504","⏱":"5382194935057372936","🖋":"5210683855702354045",
-    "🗑":"5465665476971471368","🔄":"5375338737028841420","🔤":"6124975405385391463",
-    "😀":"5897501460509234625","🆕":"5271769436091595473","📢":"5424818078833715060",
-    "🔁":"5375338737028841420","📋":"5877301185639091664","🗨":"5271604874419647061",
-}
-def _fontpost_small_caps(value):
-    return str(value or "").translate(FONTPOST_SMALL_CAPS)
-
-def _fontpost_collapse_duplicate_emoji_tags(value):
-    """Collapse accidental repeated wrappers of the same Premium Emoji."""
-    text = str(value or "")
-    pattern = re.compile(
-        r'(<tg-emoji\b[^>]*emoji-id="(\d+)"[^>]*>)'
-        r'\s*<tg-emoji\b[^>]*emoji-id="\2"[^>]*>(.*?)</tg-emoji>\s*</tg-emoji>',
-        re.I | re.S,
-    )
-    previous = None
-    while text != previous:
-        previous = text
-        text = pattern.sub(r"\1\3</tg-emoji>", text)
-    return text
-
-def _fontpost_small_caps_html_safe(value):
-    text = str(value or "")
-    tokens = []
-    def stash(match):
-        token = f"{chr(0)}{len(tokens)}{chr(0)}"
-        tokens.append(match.group(0))
-        return token
-    # Telegram identifiers and explicit <code>/<pre> values are immutable
-    # presentation: never run Small-Caps over their contents. Telegram renders
-    # these as normal monospace and makes <code> values tap-to-copy.
-    protected = re.sub(r"<(?:code|pre)\b[^>]*>.*?</(?:code|pre)>", stash, text, flags=re.I | re.S)
-    # Template variables are literal placeholders, not prose. Keep their exact
-    # spelling and typography unless the author explicitly styles them.
-    protected = re.sub(r"\{[^{}]+\}", stash, protected)
-    protected = re.sub(r"@[A-Za-z0-9_]{1,32}", stash, protected)
-    protected = re.sub(r"<[^>]+>", stash, protected)
-    protected = _fontpost_small_caps(protected)
-    for i, tag in enumerate(tokens):
-        protected = protected.replace(f"{chr(0)}{i}{chr(0)}", tag)
-    return protected
-
-def _fontpost_replace_unknown_emojis(value):
-    """Guarantee Font-Post UI never emits a plain Unicode emoji."""
-    text = str(value or "")
-    tag_pattern = re.compile(r"<tg-emoji\b[^>]*>.*?</tg-emoji>", re.I | re.S)
-    tags = []
-    def stash(match):
-        token = f"{chr(0)}{len(tags)}{chr(0)}"
-        tags.append(match.group(0))
-        return token
-    protected = tag_pattern.sub(stash, text)
-    protected = re.sub(
-        r"(?:[\U0001F000-\U0001FAFF]|[\u2600-\u27BF]|[\u2B00-\u2BFF])(?:\uFE0F|\u200D[\U0001F000-\U0001FAFF])*",
-        lambda m: '<tg-emoji emoji-id="5897501460509234625">•</tg-emoji>',
-        protected,
-    )
-    for i, tag in enumerate(tags):
-        protected = protected.replace(f"{chr(0)}{i}{chr(0)}", tag)
-    return protected
-
 def _fontpost_render_ui_text(value):
     """Remove unsupported custom-emoji wrappers without corrupting text."""
     text = str(value or "")
@@ -2561,7 +2118,7 @@ def _ensure_public_user(uid, msg=None):
         stamp=datetime.now(timezone.utc).isoformat()
 
         if row:
-            # Do not write to Supabase on every Public Mode message. Only
+            # Do not write to MongoDB on every Public Mode message. Only
             # re-activate an auto-created user or fill missing profile fields.
             update={}
             if not row.get("active") and int(row.get("added_by") or 0) == 0:
@@ -2739,7 +2296,7 @@ def add_user_access(actor_uid,value,duration):
         return True,info
     except Exception as exc:
         print(f"ADD USER ERROR: {exc}",flush=True)
-        return False,"User could not be added. Check Supabase configuration."
+        return False,"User could not be added. Check MongoDB configuration."
 
 
 def update_user_access(actor_uid,uid,duration,mode="unblock"):
@@ -2788,27 +2345,6 @@ def block_user_access(actor_uid,uid):
         return False,"User could not be blocked."
 
 
-
-def _user_picker_keyboard():
-    return {
-        "keyboard": [[{
-            "text": "Sᴇʟᴇᴄᴛ Usᴇʀ",
-            "icon_custom_emoji_id": "5870994129244131212",
-            "request_users": {
-                "request_id": 9103,
-                "user_is_bot": False,
-                "max_quantity": 1,
-                "request_name": True,
-                "request_username": True,
-                "request_photo": False,
-            },
-        }]],
-        "resize_keyboard": True,
-        "one_time_keyboard": True,
-        "selective": True,
-    }
-
-
 def _dismiss_native_reply_keyboard(chat_id):
     """Remove persistent Details/feature request keyboards immediately."""
     return destination_picker.dismiss(tg, chat_id)
@@ -2852,6 +2388,7 @@ def _open_details(uid, mid=None, accounts=False):
 def _details_result(chat_id, lines, value, parent):
     rows = [[{"text": "ᴄᴏᴘʏ ɪᴅ", "copy_text": {"text": str(value)}}], [btn("Back", parent)]]
     active = _active_panel_for_chat(chat_id)
+    lines.append("Copy the Telegram ID below or go back to inspect another account or chat.")
     text = "\n".join(lines)
     if active and active[0] == chat_id:
         return edit(chat_id, active[1], text, rows, uid=chat_id)
@@ -2865,10 +2402,10 @@ def _send_details_user(chat_id, user):
     if not uid or not name:
         return send(chat_id, "Telegram did not provide complete details for this shared user.")
     username = str(user.get("username") or "").strip().lstrip("@")
-    heading = "🤖 Bot" if user.get("is_bot") else "👤 User"
-    lines = ["<b>" + heading + "</b>", "", "🆔 <b>ID:</b> <code>" + _html_escape(uid) + "</code>"]
-    if username: lines.append("🔗 <b>Username:</b> @" + _html_escape(username))
-    lines.append("📝 <b>Name:</b> " + _html_escape(name))
+    heading = "Bot" if user.get("is_bot") else "User"
+    lines = ["<b>" + heading + "</b>", "", "<b>ID:</b> <code>" + _html_escape(uid) + "</code>"]
+    if username: lines.append("<b>Username:</b> @" + _html_escape(username))
+    lines.append("<b>Name:</b> " + _html_escape(name))
     return _details_result(chat_id, lines, uid, "details:accounts")
 
 def _send_details_chat(chat_id, shared, kind):
@@ -2879,10 +2416,10 @@ def _send_details_chat(chat_id, shared, kind):
     title = str(info.get("title") or (shared or {}).get("title") or "").strip()
     username = str(info.get("username") or (shared or {}).get("username") or "").strip().lstrip("@")
     if not title: return send(chat_id, "The exact chat title could not be retrieved. Add the bot to that chat and try again.")
-    heading = "📢 <b>Channel</b>" if kind == "channel" else "👥 <b>Group</b>"
-    lines = [heading, "", "🆔 <b>ID:</b> <code>" + _html_escape(target) + "</code>"]
-    if username: lines.append("🔗 <b>Username:</b> @" + _html_escape(username))
-    lines.append("📝 <b>Title:</b> " + _html_escape(title))
+    heading = "<b>Channel</b>" if kind == "channel" else "<b>Group</b>"
+    lines = [heading, "", "<b>ID:</b> <code>" + _html_escape(target) + "</code>"]
+    if username: lines.append("<b>Username:</b> @" + _html_escape(username))
+    lines.append("<b>Title:</b> " + _html_escape(title))
     return _details_result(chat_id, lines, target, "details:chats")
 def _send_user_details(chat_id, payload, source=""):
     payload = dict(payload or {})
@@ -2893,14 +2430,14 @@ def _send_user_details(chat_id, payload, source=""):
     username = payload.get("username")
     username = "@" + str(username).lstrip("@") if username else "—"
     lines = [
-        '<tg-emoji emoji-id="5879770735999717115">👤</tg-emoji> Uѕᴇʀ Dᴇᴛᴀɪʟs',
+        'User Details',
         "",
-        f"Nᴀᴍᴇ: {_code(name)}",
-        f"Usᴇʀɴᴀᴍᴇ: {_code(username)}",
-        f"Tᴇʟᴇɢʀᴀᴍ ID: {_code(uid)}",
+        f"Name: {_code(name)}",
+        f"Username: {_code(username)}",
+        f"Telegram ID: {_code(uid)}",
     ]
     if payload.get("is_bot") is not None:
-        lines.append(f"Bᴏᴛ: {'Yᴇs' if payload.get('is_bot') else 'Nᴏ'}")
+        lines.append(f"Bot: {'Yes' if payload.get('is_bot') else 'No'}")
     send(chat_id, "\n".join(lines))
 
 def remove_user_access(actor_uid, uid):
@@ -2935,12 +2472,12 @@ def nonuser_settings(uid, mid=None):
 def users_menu(chat_id,mid=None):
     public=_public_mode()
     state="ON" if public else "OFF"
-    rows=[[btn("➕ Add User","users_add")],[btn("🟢 Active Users","users_active")],[btn("🔴 Blocked Users","users_blocked")],[btn(f"Public • {state}","public_toggle")],[btn("Back","root")]]
+    rows=[[btn("Add User","users_add")],[btn("Active Users","users_active")],[btn("Blocked Users","users_blocked")],[btn(f"Public • {state}","public_toggle")],[btn("Back","root")]]
     text=_page_text("users_menu")
     return edit(chat_id,mid,text,rows) if mid else command_panel_send(chat_id,chat_id,text,rows)
 
 def users_add_menu(chat_id,mid=None):
-    rows=[[btn("🆔 Add by Telegram ID","users_add_id")],[btn("Back","users")]]
+    rows=[[btn("Add by Telegram ID","users_add_id")],[btn("Back","users")]]
     text=_page_text("users_add_menu")
     return edit(chat_id,mid,text,rows) if mid else panel_send(_panel_uid_for_chat(chat_id) or 0,chat_id,text,rows)
 
@@ -2955,7 +2492,7 @@ def _sync_expired_users():
 
 def users_state_menu(chat_id, mid=None, active=True):
     if not supabase:
-        return edit(chat_id, mid, "❌ MongoDB Atlas is not configured.", [[btn("Back", "users")]])
+        return edit(chat_id, mid, "MongoDB Atlas is not configured.", [[btn("Back", "users")]])
     _sync_expired_users()
     try:
         rows = supabase.table("bot_users").select("telegram_id,username,first_name,last_name,active,expires_at").eq("is_root_admin", False).eq("active", bool(active)).order("added_at", desc=True).limit(100).execute().data or []
@@ -2963,206 +2500,20 @@ def users_state_menu(chat_id, mid=None, active=True):
         print(f"USER STATE LIST ERROR: {exc}", flush=True)
         rows = []
     title = "ACTIVE USERS" if active else "BLOCKED USERS"
-    icon_id = "5427009714745517609" if active else "5465665476971471368"
-    lines = [f'<tg-emoji emoji-id="{icon_id}">{"✅" if active else "🗑"}</tg-emoji> {title}', "━━━━━━━━━━━━━━━━━━", "", f'Uѕᴇʀѕ: {len(rows)}']
+    lines = [title, "", f"Users: {len(rows)}", "Select a user to review their access and saved drafts."]
     buttons = []
     for user in rows:
         uid = int(user.get("telegram_id") or 0)
         name = " ".join(x for x in [user.get("first_name"), user.get("last_name")] if x).strip()
         username = f"@{user.get('username')}" if user.get("username") else ""
         label = name or username or str(uid)
-        buttons.append([btn(f"👤 {label[:42]}", f"user_open:{uid}")])
+        buttons.append([{"text": label[:42], "_user_button_text": True, "callback_data": f"user_open:{uid}"}])
     if not rows:
-        lines.append("\nNᴏ ᴜsᴇʀs ɪɴ ᴛʜɪs sᴛᴀᴛᴇ.")
+        lines.append("\nNo users in this state.")
     buttons.append([btn("Back", "users")])
     return edit(chat_id, mid, "\n".join(lines), buttons) if mid else panel_send(_panel_uid_for_chat(chat_id) or 0,chat_id,"\n".join(lines),buttons)
 
 
-
-DEFAULT_EMOJI_PACK_SLUG = "RestrictedEmoji"
-
-BUILTIN_EMOJI_PACKS = {
-    DEFAULT_EMOJI_PACK_SLUG: {
-        "title": "Animated Emoji",
-        "emojis": [],
-        "builtin": True,
-    },
-}
-def _user_emoji_packs():
-    # Retired feature: never load legacy emoji-pack settings.
-    return {}
-
-def _emoji_packs():
-    # Emoji-pack importing/browsing has been retired. Legacy database values
-    # are purged during startup and are never loaded into runtime state.
-    return {}
-
-def _available_button_emojis():
-    now = time.time()
-    with CACHE_LOCK:
-        cached = EMOJI_LOOKUP_CACHE.get("button_choices")
-        if cached and now - cached[0] < EMOJI_LOOKUP_CACHE_TTL:
-            return list(cached[1])
-    choices=[]; seen=set()
-    for pack in _emoji_packs().values():
-        for item in (pack or {}).get("emojis") or []:
-            if not isinstance(item,dict): continue
-            emoji_id=str(item.get("custom_emoji_id") or "")
-            if not emoji_id.isdigit() or emoji_id in seen: continue
-            seen.add(emoji_id)
-            choices.append((emoji_id,str(item.get("emoji") or "✨")))
-    with CACHE_LOCK:
-        EMOJI_LOOKUP_CACHE["button_choices"]=(time.time(),list(choices))
-    return choices
-
-def _emoji_pack_callback_key(slug):
-    # Telegram callback_data is limited to 64 bytes. Sticker-set names can
-    # themselves be long, so never put the raw slug into callback_data.
-    import hashlib
-    return hashlib.sha1(str(slug).encode("utf-8")).hexdigest()[:12]
-
-
-def _emoji_pack_from_callback_key(packs, key):
-    key = str(key or "")
-    for slug, pack in (packs or {}).items():
-        if _emoji_pack_callback_key(slug) == key:
-            return slug, pack
-    return "", None
-
-
-def _emoji_pack_slug(value):
-    raw = str(value or "").strip()
-    # Accept the normal Telegram addemoji URL in http/https form, with or
-    # without a trailing slash/query, plus a plain pack name.
-    m = re.search(r"(?:https?://)?(?:t\.me|telegram\.me)/addemoji/([A-Za-z0-9_]+)", raw, re.I)
-    if m:
-        return m.group(1)
-    m = re.search(r"^tg://addemoji\?set=([A-Za-z0-9_]+)$", raw, re.I)
-    if m:
-        return m.group(1)
-    if re.fullmatch(r"[A-Za-z0-9_]{1,64}", raw):
-        return raw
-    return ""
-
-
-
-EMOJI_PACK_INSTRUCTIONS = (
-    "Iᴍᴘᴏʀᴛᴇᴅ ᴄᴜsᴛᴏᴍ Eᴍᴏᴊɪs ᴀʀᴇ ᴀᴠᴀɪʟᴀʙʟᴇ ғᴏʀ Pᴏsᴛ Tɪᴛʟᴇs, Bᴜᴛᴛᴏɴ Iᴄᴏɴs."
-)
-EMOJI_OWNER_LINE = ""
-
-def emoji_pack_detail(chat_id, mid, slug, pack, page=1):
-    items = [item for item in (pack.get("emojis") or []) if isinstance(item, dict) and item.get("custom_emoji_id")]
-    # Telegram reply_markup has a size limit. With a Premium custom-emoji icon
-    # plus CopyTextButton on each item, 90 is the safe maximum for current IDs.
-    # It remains within the requested "up to 100" range without losing either
-    # the Premium visual or direct  clipboard copy.
-    per_page = 95
-    total_pages = max(1, (len(items) + per_page - 1) // per_page)
-    try:
-        page = int(page or 1)
-    except (TypeError, ValueError):
-        page = 1
-    page = max(1, min(page, total_pages))
-    start = (page - 1) * per_page
-    visible = items[start:start + per_page]
-
-    callback_key = _emoji_pack_callback_key(slug)
-    rows = []
-    row = []
-    for item in visible:
-        emoji_id = str(item.get("custom_emoji_id"))
-        # Premium Emoji is the only visible glyph; CopyTextButton copies {ID}.
-        row.append(btn("⠀", copy_text="{"+emoji_id+"}", emoji_key=emoji_id))
-        if len(row) == 5:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-
-    nav = []
-    if page > 1:
-        nav.append(btn("Previous", f"emoji_pack:{callback_key}:{page - 1}"))
-    if page < total_pages:
-        nav.append(btn("Next", f"emoji_pack:{callback_key}:{page + 1}"))
-    if nav:
-        rows.append(nav)
-    if page == total_pages and is_admin(chat_id) and slug not in BUILTIN_EMOJI_PACKS:
-        rows.append([btn("🗑 Remove Pack", f"emoji_pack_remove:{callback_key}:{page}")])
-    rows.append([btn("Back", "emoji_packs")])
-
-    text = (
-        _emoji_pack_display_html(pack, slug)
-        + "\n━━━━━━━━━━━━━━━━━━\n\n"        + f"Tᴏᴛᴀʟ Eᴍᴏᴊɪs: {len(items)}"
-        + f"\nPᴀɢᴇ: {page}/{total_pages}"
-        + "\n\n"
-        + EMOJI_PACK_INSTRUCTIONS
-        + "\n\n" + EMOJI_OWNER_LINE
-    )
-    return edit(chat_id, mid, text, rows)
-
-
-def _clean_emoji_pack_title(value, slug=""):
-    raw = str(value or slug or "").strip()
-    # Remove every Telegram-style username, then append exactly one owner
-    # username to every displayed/imported pack name.
-    raw = re.sub(r"@[A-Za-z0-9_]{1,32}", "", raw)
-    raw = re.sub(r"\s{2,}", " ", raw).strip(" -_•|:")
-    base = raw or str(slug or "Emoji Pack")
-    return f"{base}"
-
-def _emoji_pack_display_name(pack, slug):
-    clean = _clean_emoji_pack_title((pack or {}).get("title"), slug)
-    return clean
-
-
-def _emoji_pack_display_html(pack, slug):
-    """First Premium Emoji and clean pack title."""
-    items = (pack or {}).get("emojis") or []
-    first = items[0] if items and isinstance(items[0], dict) else {}
-    emoji_id = str(first.get("custom_emoji_id") or "")
-    fallback = str(first.get("emoji") or "✨")
-    name = _emoji_pack_display_name(pack, slug)
-    if emoji_id.isdigit():
-        return f'<tg-emoji emoji-id="{emoji_id}">{_html_escape(fallback)}</tg-emoji> {_html_escape(name)}'
-    return f'{_html_escape(fallback)} {_html_escape(name)}'
-
-def _normalize_emoji_pack_records(packs):
-    normalized = {}
-    changed = False
-    for slug, pack in (packs or {}).items():
-        if not isinstance(pack, dict):
-            continue
-        item = dict(pack)
-        clean = _clean_emoji_pack_title(item.get("title"), slug)
-        if item.get("title") != clean:
-            item["title"] = clean
-            changed = True
-        normalized[str(slug)] = item
-    return normalized, changed
-
-
-def emoji_packs_menu(chat_id, mid=None):
-    text="<b><u>EMOJI FEATURES REMOVED</u></b>\n\n<i>Emoji packs and emoji picker controls are no longer available.</i>"
-    rows=[[btn("Back","root")]]
-    return edit(chat_id,mid,text,rows) if mid else panel_send(_panel_uid_for_chat(chat_id) or 0,chat_id,text,rows)
-
-BUTTON_EMOJI_DEFAULTS = {
-    "font": "6124975405385391463",
-    "post": "5877700484453634587",
-    "root": "5244628717409439861",
-    "users": "5886412370347036129",
-    "post_new": "5271769436091595473",
-    "post_drafts": "5873094527165665327",
-    "users_add": "5258362837411045098",
-    "users_list": "5886412370347036129",
-    "users_add_id": "5301096984617166561",
-    "emoji_packs": "5242267700872386174",
-    "emoji_pack_add": "6156854417887859761",
-    "nonuser_message": "5929331428780151040",
-    "users_active": "5244483757968231937",
-    "users_blocked": "5242266713029904594",
-}
 
 def _nonuser_message_payload():
     raw=_setting("non_user_message")
@@ -3197,7 +2548,7 @@ def _send_nonuser_message(chat_id):
 
 
 def users_list_menu(chat_id,mid=None):
-    if not supabase:return edit(chat_id,mid,"❌ Supabase is not configured.",[[btn("Back","users")]])
+    if not supabase:return edit(chat_id,mid,"MongoDB is not configured.",[[btn("Back","users")]])
     try: rows=supabase.table("bot_users").select("telegram_id,username,first_name,last_name,active,is_root_admin").eq("is_root_admin",False).order("added_at",desc=True).limit(50).execute().data or []
     except Exception as exc: print(f"USER LIST ERROR: {exc}",flush=True); rows=[]
     buttons=[]
@@ -3297,7 +2648,7 @@ def user_remove_confirm(chat_id,mid,uid):
     if not row or row.get("is_root_admin"):return users_list_menu(chat_id,mid)
     name=" ".join(x for x in [row.get("first_name"),row.get("last_name")] if x) or str(uid)
     text=_page_text("user_remove_confirm",**{"Name":name,"Telegram ID":uid})
-    rows=[[btn("🗑 YES, PERMANENTLY REMOVE",f"user_remove:{uid}")],[btn("⬅️ Cancel",f"user_open:{uid}")]]
+    rows=[[btn("YES, PERMANENTLY REMOVE",f"user_remove:{uid}")],[btn("Cancel",f"user_open:{uid}")]]
     return edit(chat_id,mid,text,rows)
 
 # Complete mathematical-alphabet tables used by the 25-style font engine.
@@ -3388,8 +2739,6 @@ def font_convert(text, style_id):
         return text
     # Preserve runtime-like braces exactly.
     return re.sub(r"\{.*?\}|[^{}]+", lambda m: m.group(0) if m.group(0).startswith("{") else m.group(0).translate(table), text)
-
-
 
 
 def font_convert_with_custom_emojis(text, style_id, entities):
@@ -3644,7 +2993,7 @@ def draft_save(draft):
             EDIT_DRAFTS[key]=copy.deepcopy(draft)
         return True
     if not supabase:
-        print("DRAFT SAVE ERROR: Supabase is not configured", flush=True)
+        print("DRAFT SAVE ERROR: MongoDB is not configured", flush=True)
         return False
     try:
         items = _media_items_get(draft)
@@ -3807,7 +3156,6 @@ def admin_root(chat_id, mid=None, root_admin=True):
     text = _page_text("admin_root" if root_admin else "user_root")
     return edit(chat_id, mid, text, rows) if mid else panel_send(_panel_uid_for_chat(chat_id) or 0, chat_id, text, rows)
 
-FONT_EMOJI_IDS={"1":"5471883477219549006","2":"5260426225599405269","3":"5431376038628171216","4":"5471952986970267163","5":"5472164874886846699","6":"5470177992950946662","7":"5469718869536940860","8":"5226512880362332956","9":"5373098009640836781","10":"5334882760735598374","11":"5377844313575150051","12":"5471978009449731768","13":"5471952986970267163","14":"5379679518740978720","15":"5467480195143310096","16":"5350460637182993292","17":"5469741319330996757","18":"5190498849440931467","19":"5359441070201513074","20":"5458799228719472718","21":"5467406098367521267","22":"5375163339154399459","23":"5470060791883374114","24":"5373039692574893940","25":"5334882760735598374"}
 FONT_FIRST_PAGE_SIZE = 26
 FONT_TOTAL_PAGES = 1
 
@@ -3823,8 +3171,7 @@ def _font_keyboard(page=1):
     for offset in range(0, len(styles), 2):
         group = styles[offset:offset + 2]
         rows.append([
-            btn(_font_button_label(label, sid), f"font_style:{sid}",
-                emoji_key=FONT_EMOJI_IDS.get(str(sid)))
+            btn(_font_button_label(label, sid), f"font_style:{sid}")
             for sid, label in group
         ])
     rows.append([btn("Back", "root")])
@@ -4239,17 +3586,6 @@ def drafts_menu(chat_id,mid,uid):
     rows.append([btn("New Post","post_new"),btn("Back","post")])
     return edit(chat_id,mid,_page_text("drafts_menu",**{"Draft Count":len(drafts)}),rows)
 
-def post_style_menu(chat_id,mid,d):
-    current = str(d.get("post_style") or "normal").lower()
-    normal_label = "Normal • Selected" if current == "normal" else "Normal"
-    styled_label = "Styled • Selected" if current == "rich" else "Styled"
-    rows = [
-        [btn(normal_label,f"p_style_set:{d['id']}:normal",emoji_key="6181690847961027504")],
-        [btn(styled_label,f"p_style_set:{d['id']}:rich",emoji_key="5431456208487716895")],
-        [btn("Back",f"p_open:{d['id']}",emoji_key="5469735272017043817",style="primary")],
-    ]
-    text = "POST STYLE\n━━━━━━━━━━━━━━━━━━\n\nCurrent: <code>"+_html_escape("Styled" if current=="rich" else "Normal")+"</code>\n\nNormal uses the regular layout; Styled uses rich layout. Premium emojis stay unchanged."
-    return edit(chat_id,mid,text,rows)
 
 
 def _has_rich_buttons(d):
@@ -4351,46 +3687,6 @@ def _open_media_prompt(uid,chat_id,mid,d,choice=None):
     elif choice == "embed":
         hint = "Paste a public HTTP(S) image or video URL."
     return edit(chat_id, mid, ("REPLACE MEDIA #1" if items or d.get("embed_url") else "ADD MEDIA") + "\n\n" + hint, rows)
-
-def post_emojis_menu(chat_id, mid, d, page=1):
-    text = (
-        '<tg-emoji emoji-id="5874948844935974490">⭐️</tg-emoji> EMOJI PACKS REMOVED\n\n'
-        "Emoji-pack importing and browsing are no longer available."
-    )
-    return edit(chat_id, mid, text, [[btn("Back", f"p_open:{d['id']}")]])
-
-
-def post_emoji_pack_detail(chat_id, mid, d, slug, pack, page=1):
-    items = [item for item in (pack.get("emojis") or []) if isinstance(item, dict) and item.get("custom_emoji_id")]
-    per_page = 95
-    total_pages = max(1, (len(items) + per_page - 1) // per_page)
-    try:
-        page = int(page or 1)
-    except (TypeError, ValueError):
-        page = 1
-    page = max(1, min(page, total_pages))
-    start = (page - 1) * per_page
-    visible = items[start:start + per_page]
-    key = _emoji_pack_callback_key(slug)
-    rows, row = [], []
-    for item in visible:
-        emoji_id = str(item.get("custom_emoji_id"))
-        row.append(btn("⠀", copy_text="{"+emoji_id+"}", emoji_key=emoji_id))
-        if len(row) == 5:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    nav = []
-    if page > 1:
-        nav.append(btn("Previous", f"p_emojipack:{d['id']}:{key}:{page-1}"))
-    if page < total_pages:
-        nav.append(btn("Next", f"p_emojipack:{d['id']}:{key}:{page+1}"))
-    if nav:
-        rows.append(nav)
-    rows.append([btn("Back", f"p_emojis:{d['id']}")])
-    text = _emoji_pack_display_html(pack, slug) + "\n━━━━━━━━━━━━━━━━━━\n\n" + EMOJI_PACK_INSTRUCTIONS + f" Page {page}/{total_pages}"
-    return edit(chat_id, mid, text, rows)
 
 
 def _button_items_get(d):
@@ -4672,25 +3968,6 @@ def button_settings_menu(chat_id,mid,d,i):
     return edit(chat_id,mid,text,rows)
 
 
-def post_button_emoji_picker(chat_id,mid,d,i,page=1):
-    _button_state_sync(d);button=_button_get(d,i)
-    if button is None:return buttons_menu(chat_id,mid,d)
-    choices=_available_button_emojis();per_page=20;total_pages=max(1,(len(choices)+per_page-1)//per_page)
-    try:page=int(page or 1)
-    except (TypeError,ValueError):page=1
-    page=max(1,min(page,total_pages));start=(page-1)*per_page;visible=choices[start:start+per_page];rows=[]
-    if button.get("custom_emoji_id"):rows.append([btn("Remove Premium Emoji",f"p_be_clear:{d['id']}:i:{i}",emoji_key="5465665476971471368")])
-    for eid,preview in visible:rows.append([btn(preview,f"p_be_set:{d['id']}:i:{i}:{eid}",emoji_key=eid)])
-    nav=[]
-    if page>1:nav.append(btn("Previous",f"p_be_pick:{d['id']}:i:{i}:{page-1}",emoji_key="5469735272017043817"))
-    if page<total_pages:nav.append(btn("Next",f"p_be_pick:{d['id']}:i:{i}:{page+1}",emoji_key="5471978009449731768"))
-    if nav:rows.append(nav)
-    rows.append([btn("Back",f"p_btn_edit:{d['id']}:i:{i}",emoji_key="5469735272017043817")])
-    text='<tg-emoji emoji-id="5874948844935974490">⭐️</tg-emoji> BUTTON PREMIUM EMOJI\n━━━━━━━━━━━━━━━━━━\n\nButton: '+_button_rich_text_ui(button)+' | Available: '+str(len(choices))+' | Page: '+str(page)+'/'+str(total_pages)+'\n\nSelect a Premium Emoji.'
-    if not choices:text+="\n\nNo Emoji Pack available."
-    return edit(chat_id,mid,text,rows)
-
-
 def colour_menu(chat_id,mid,d):
     _button_state_sync(d);items=_button_items_get(d);rows=[]
     for i,item_data in enumerate(items):rows.append([btn(f"Button: {str(item_data.get('text') or 'Button')[:35]}",f"p_color_pick:{d['id']}:i:{i}",emoji_key="5431456208487716895")])
@@ -4698,13 +3975,13 @@ def colour_menu(chat_id,mid,d):
     return edit(chat_id,mid,_page_text("colour_menu"),rows)
 
 def post_all_colour_menu(chat_id,mid,d):
-    """Bulk colour picker for all buttons in the current post."""
+    """Bulk color picker for all buttons in the current post."""
     _button_state_sync(d)
     rows=[
         [btn("Green",f"p_all_color_set:{d['id']}:success",style="success",emoji_key="5206607081334906820")],
         [btn("Blue",f"p_all_color_set:{d['id']}:primary",style="primary",emoji_key="5879785854284599288")],
         [btn("Red",f"p_all_color_set:{d['id']}:danger",style="danger",emoji_key="5210952531676504517")],
-        [btn("No Colour",f"p_all_color_set:{d['id']}:none",emoji_key="5240241223632954241")],
+        [btn("No Color",f"p_all_color_set:{d['id']}:none",emoji_key="5240241223632954241")],
         [btn("Back",f"p_buttons:{d['id']}",emoji_key="5469735272017043817",style="primary")],
     ]
     return edit(chat_id,mid,"ALL BUTTON STYLE\n━━━━━━━━━━━━━━━━━━\n\nChoose once to change the style of every button in this post.",rows)
@@ -4714,7 +3991,7 @@ def colour_picker(chat_id,mid,d,i,back_cb=None):
     _button_state_sync(d);b=_button_get(d,i)
     if b is None:return buttons_menu(chat_id,mid,d)
     current=b.get("style") or "none";ref=f"i:{int(i)}"
-    rows=[[btn("Green",f"p_color_set:{d['id']}:{ref}:success",style="success",emoji_key="5206607081334906820")],[btn("Blue",f"p_color_set:{d['id']}:{ref}:primary",style="primary",emoji_key="5879785854284599288")],[btn("Red",f"p_color_set:{d['id']}:{ref}:danger",style="danger",emoji_key="5210952531676504517")],[btn("No Colour",f"p_color_set:{d['id']}:{ref}:none",emoji_key="5240241223632954241")],[btn("Back",back_cb or f"p_color:{d['id']}",emoji_key="5469735272017043817",style="primary")]]
+    rows=[[btn("Green",f"p_color_set:{d['id']}:{ref}:success",style="success",emoji_key="5206607081334906820")],[btn("Blue",f"p_color_set:{d['id']}:{ref}:primary",style="primary",emoji_key="5879785854284599288")],[btn("Red",f"p_color_set:{d['id']}:{ref}:danger",style="danger",emoji_key="5210952531676504517")],[btn("No Color",f"p_color_set:{d['id']}:{ref}:none",emoji_key="5240241223632954241")],[btn("Back",back_cb or f"p_color:{d['id']}",emoji_key="5469735272017043817",style="primary")]]
     return edit(chat_id,mid,_page_text("colour_picker",**{"Button Name":_button_rich_text_ui(b),"Current Style":current}),rows)
 
 def _resolve_post_target(target,target_type):
@@ -4732,6 +4009,9 @@ _POST_DEFAULT = os.getenv("POST_DESTINATION_ID", "").strip()
 def _post_defaults():
     values = _POST_DEFAULT if isinstance(_POST_DEFAULT, (list, tuple)) else [_POST_DEFAULT]
     return [{"type": "channel", "id": str(value), "title": ""} for value in values[:3] if value]
+
+
+MAX_DESTINATIONS = 25
 
 
 def _destination_targets(d):
@@ -4754,7 +4034,7 @@ def _destination_targets(d):
             out.append({"type":"user" if dtype=="user" else ("group" if dtype=="group" else "channel"),"id":target,"resolved":resolved,"title":title})
     if d.get("edit_target"):
         return []
-    return out[:26]  # Keep legacy drafts containing 26 destinations readable.
+    return out  # Validate before publishing. Never silently drop legacy targets.
 
 
 def _destination_sync_legacy(d,targets):
@@ -4789,7 +4069,7 @@ def _destination_add(d,dtype,target,title=None):
     if not resolved:return False,"Telegram returned an invalid destination ID."
     targets=_destination_targets(d)
     if any(x["type"]==base_type and x["id"]==target for x in targets):return False,"This destination is already added."
-    if len(targets)>=25:return False,"A Post can have at most 25 destinations."
+    if len(targets)>=MAX_DESTINATIONS:return False,"A Post can have at most 25 destinations."
     targets.append({"type":base_type,"id":target,"resolved":resolved,"title":str(title or "").strip()})
     _destination_sync_legacy(d,targets); d["updated_at"]=time.time()
     return True,"Destination added."
@@ -4942,7 +4222,7 @@ def _destination_picker_error(uid,cid,picker,d,message):
     _set_session(uid,state)
     tg("sendMessage",{
         "chat_id":cid,
-        "text":"⚠️ "+str(message or "Could not add this destination."),
+        "text":""+str(message or "Could not add this destination."),
         "reply_markup":{"remove_keyboard":True},
     })
     if d:
@@ -5006,7 +4286,7 @@ def _start_destination_picker(uid, cid, pid, dtype, panel_mid):
     draft = draft_load(str(pid), uid)
     if not draft:
         return False
-    if len(_destination_targets(draft)) >= 25:
+    if len(_destination_targets(draft)) >= MAX_DESTINATIONS:
         send(cid, "Remove a destination before adding another. Each post supports up to 25 destinations.")
         return False
     return _open_post_picker(uid, cid, pid, panel_mid)
@@ -5054,54 +4334,6 @@ def _button_custom_emoji_ids(button):
             return recovered
     value = str(button.get("custom_emoji_id") or "").strip()
     return [value] if value.isdigit() else []
-
-
-def _rich_custom_emoji_fallbacks():
-    """Resolve each Premium ID to Telegram's own valid fallback emoji.
-    
-    RichMessage validates the alternative_text against the custom emoji. Using
-    a generic fallback (for example ⭐️) can therefore make the whole Rich
-    message fail with RICH_MESSAGE_EMOJI_INVALID. getCustomEmojiStickers is
-    authoritative for the ID -> emoji mapping.
-    """
-    lookup = {}
-    try:
-        ids = []
-        # RichMessage can contain Premium Emojis from the Post Title as well
-        # as Button text. Resolve every saved/imported ID, not only button IDs.
-        for eid, _fallback in _available_button_emojis():
-            eid = str(eid).strip()
-            if eid.isdigit() and eid not in ids:
-                ids.append(eid)
-        try:
-            for pack in _emoji_packs().values():
-                if not isinstance(pack, dict):
-                    continue
-                for item in pack.get("emojis") or []:
-                    if not isinstance(item, dict):
-                        continue
-                    eid = str(item.get("custom_emoji_id") or "").strip()
-                    if eid.isdigit() and eid not in ids:
-                        ids.append(eid)
-        except Exception as exc:
-            print(f"RICH EMOJI PACK LOOKUP ERROR: {exc}", flush=True)
-        if not ids:
-            return lookup
-        for offset in range(0, len(ids), 100):
-            chunk = ids[offset:offset + 100]
-            result = tg("getCustomEmojiStickers", {"custom_emoji_ids": chunk})
-            if not result.get("ok"):
-                continue
-            for sticker in result.get("result") or []:
-                if not isinstance(sticker, dict):
-                    continue
-                eid = str(sticker.get("custom_emoji_id") or "").strip()
-                emoji = str(sticker.get("emoji") or "").strip()
-                if eid.isdigit() and emoji:
-                    lookup[eid] = emoji
-    except Exception as exc:
-        print(f"RICH BUTTON EMOJI LOOKUP ERROR: {exc}", flush=True)
-    return lookup
 
 
 def _rich_button_text(button, lookup=None):
@@ -5225,8 +4457,6 @@ def _embed_block(url):
 
 
 def _embedded_title(d, inserts=None):
-    from aiogram.types import MessageEntity
-    from aiogram.utils.text_decorations import html_decoration
     title = str(d.get("title") or "")
     if not title:
         return ""
@@ -5238,8 +4468,8 @@ def _embedded_title(d, inserts=None):
         for entity in source:
             lo, hi = max(left, entity["offset"]), min(right, entity["offset"] + entity["length"])
             if hi > lo:
-                entities.append(MessageEntity.model_validate(dict(entity, offset=lo-left, length=hi-lo)))
-        return "<p>" + html_decoration.unparse(title[start:end], entities).replace("\n", "<br/>") + "</p>"
+                entities.append(dict(entity, offset=lo-left, length=hi-lo))
+        return "<p>" + ui_format.entity_html(title[start:end], entities).replace("\n", "<br/>") + "</p>"
     parts, start = [], 0
     for line, match in enumerate(re.finditer("\n", title), 1):
         if inserts and line in inserts:
@@ -5529,7 +4759,6 @@ def _post_return(uid, chat_id, d, fallback=None, return_cb=None):
     # callback. A stale return_cb must never skip one or more Builder pages.
     session_return=str(_session(uid).get("return_cb") or "")
     cb=str(return_cb or fallback or session_return or f"p_open:{d['id']}")
-    _title_emoji_panel_clear(uid,chat_id)
     _clear_session(uid)
     mid=int((_active_panel_for_chat(chat_id) or (0,0))[1] or 0)
 
@@ -5592,31 +4821,20 @@ def _message_content(msg, limit=4096):
     # Some Telegram clients/flows can deliver a custom-emoji-only input where
     # the useful content is represented by the custom_emoji entities but the
     # plain text field is empty. Rebuild that input from the imported emoji
-    # pack fallback so Title/Name editors don't incorrectly report "empty".
+    # entity IDs so Title/Name editors do not report empty input.
     if not text.strip():
         custom = [
             e for e in clean
             if e.get("type") == "custom_emoji" and str(e.get("custom_emoji_id") or "").isdigit()
         ]
         if custom:
-            lookup = {}
-            try:
-                for pack in _emoji_packs().values():
-                    if not isinstance(pack, dict):
-                        continue
-                    for item in pack.get("emojis") or []:
-                        if isinstance(item, dict) and item.get("custom_emoji_id"):
-                            lookup[str(item["custom_emoji_id"])] = str(item.get("emoji") or "⭐️")
-            except Exception as exc:
-                print(f"MESSAGE CUSTOM EMOJI FALLBACK ERROR: {exc}", flush=True)
-
             custom.sort(key=lambda e: int(e.get("offset", 0) or 0))
             rebuilt = []
             rebuilt_entities = []
             out_offset = 0
             for entity in custom:
                 emoji_id = str(entity.get("custom_emoji_id"))
-                fallback = lookup.get(emoji_id, "⭐️")
+                fallback = "⭐️"
                 rebuilt.append(fallback)
                 rebuilt_entities.append({
                     "type": "custom_emoji",
@@ -5844,7 +5062,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
                 panel_send(uid, chat_id, "The target draft is unavailable. Open the Post Builder and try again.", [[btn("Post Builder", "post")]])
             return True
         if not value:
-            send(chat_id, "⚠️ Send a valid link starting with https://, http://, or tg://. This button is still waiting for its link.")
+            send(chat_id, "Send a valid link starting with https://, http://, or tg://. This button is still waiting for its link.")
             return True
         button = items[idx]
         button["kind"] = "url"
@@ -5852,7 +5070,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         button.pop("data", None)
         button.pop("copy_text", None)
         if not draft_save(d):
-            send(chat_id, "❌ Could not save this link. Please send it again.")
+            send(chat_id, "Could not save this link. Please send it again.")
             return True
         _builder_preview_refresh(uid, chat_id, d)
         old_prompt = int(s.get("prompt_mid") or 0)
@@ -5868,7 +5086,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         imported_count = max(1, end_idx - start_idx)
         if next_idx < end_idx:
             next_label = str(items[next_idx].get("text") or "Button")[:80]
-            prompt_result = send(chat_id, f"🔗 Link for button {next_idx - start_idx + 1}/{imported_count}: {next_label}\nSend its URL.")
+            prompt_result = send(chat_id, f"Link for button {next_idx - start_idx + 1}/{imported_count}: {next_label}\nSend its URL.")
             prompt_mid = int((prompt_result.get("result") or {}).get("message_id") or 0) if prompt_result.get("ok") else 0
             _set_session(uid, {"flow": "post_import_buttons_links", "step": "link", "pid": pid, "button_index": next_idx, "button_end_index": end_idx, "button_start_index": start_idx, "prompt_mid": prompt_mid, "panel_mid": s.get("panel_mid"), "return_cb": "p_buttons:" + pid})
             return True
@@ -5889,10 +5107,10 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         existing_button_count = len(_button_items_get(d)) if buttons_only else 0
         ok, detail = _import_post_fields(d, msg, buttons_only=buttons_only)
         if not ok:
-            send(chat_id, "⚠️ " + detail)
+            send(chat_id, "" + detail)
             return True
         if not draft_save(d):
-            send(chat_id, "❌ Imported data could not be saved.")
+            send(chat_id, "Imported data could not be saved.")
             return True
         # The source is no longer needed once its content/buttons are safely
         # persisted in the draft. Keep it if validation or saving failed.
@@ -5924,12 +5142,12 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             _builder_preview_refresh(uid, chat_id, d)
             _clear_session(uid)
             first_label = str(items[imported_start].get("text") or "Button")[:80]
-            prompt_result = send(chat_id, f"🔗 Link for button 1/{imported_count}: {first_label}\nSend its URL.")
+            prompt_result = send(chat_id, f"Link for button 1/{imported_count}: {first_label}\nSend its URL.")
             prompt_mid = int((prompt_result.get("result") or {}).get("message_id") or 0) if prompt_result.get("ok") else 0
             _set_session(uid, {"flow": "post_import_buttons_links", "step": "link", "pid": str(d["id"]), "button_index": imported_start, "button_end_index": len(items), "button_start_index": imported_start, "prompt_mid": prompt_mid, "panel_mid": s.get("panel_mid"), "return_cb": "p_buttons:" + str(d["id"])})
             return True
         _clear_session(uid)
-        send(chat_id, "✅ " + detail + " Caption and media were imported.")
+        send(chat_id, "✨ " + detail + " Caption and media were imported.")
         # Imported post buttons must get fresh URLs; do not silently reuse source links.
         items = _button_items_get(d)
         if items:
@@ -5939,12 +5157,12 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
                 item["data"] = "pending:" + uuid.uuid4().hex[:12]
                 item.pop("copy_text", None)
             if not draft_save(d):
-                send(chat_id, "⚠️ Post imported, but button links could not be prepared. Please open Links in the Builder.")
+                send(chat_id, "Post imported, but button links could not be prepared. Please open Links in the Builder.")
                 _post_return(uid, chat_id, d, fallback="p_open:" + str(d["id"]))
                 return True
             _builder_preview_refresh(uid, chat_id, d)
             first_label = str(items[0].get("text") or "Button")[:80]
-            prompt_result = send(chat_id, f"🔗 Link for button 1/{len(items)}: {first_label}\\nSend its URL.")
+            prompt_result = send(chat_id, f"Link for button 1/{len(items)}: {first_label}\nSend its URL.")
             prompt_mid = int((prompt_result.get("result") or {}).get("message_id") or 0) if prompt_result.get("ok") else 0
             _set_session(uid, {"flow": "post_import_buttons_links", "step": "link", "pid": str(d["id"]), "button_index": 0, "button_end_index": len(items), "button_start_index": 0, "prompt_mid": prompt_mid, "return_cb": "p_open:" + str(d["id"])})
             return True
@@ -5963,7 +5181,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         if _utf16_len(converted) > 4096:
             send(
                 chat_id,
-                "⚠️ Converted text is too long for Telegram. Please send a shorter text.",
+                "Converted text is too long for Telegram. Please send a shorter text.",
             )
             return True
 
@@ -5979,7 +5197,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             send_payload["entities"] = custom_entities
         _content_tg("sendMessage", send_payload)
         panel_send(uid, chat_id, _page_text("font_result"), [
-            [btn("🔁 Same Font", f"font_style:{style_id}")],
+            [btn("Same Font", f"font_style:{style_id}")],
             [btn("Back", "font")],
         ])
         return True
@@ -5993,9 +5211,9 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         if not is_admin(uid):
             _clear_session(uid); return True
         if not re.fullmatch(r"\d{1,20}",text.strip()):
-            send(chat_id,"⚠️ Send the numeric Telegram User ID."); return True
+            send(chat_id,"Send the numeric Telegram User ID."); return True
         _prompt(uid,"users","add_duration",mid=s.get("panel_mid"),target_uid=int(text.strip()))
-        edit(chat_id,int(s.get("panel_mid") or 0),"⏱ ADD USER\n\nSend a duration such as 7D, or 0D for unlimited access.",[[btn("Back","users_add")]])
+        edit(chat_id,int(s.get("panel_mid") or 0),"ADD USER\n\nSend a duration such as 7D, or 0D for unlimited access.",[[btn("Back","users_add")]])
         return True
 
     if s.get("flow") == "users" and step == "add_duration":
@@ -6006,9 +5224,9 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         if ok:
             info=result
             username="@"+str(info["username"]) if info.get("username") else "—"
-            send(chat_id,'✨ USER ADDED\n\nUsᴇʀɴᴀᴍᴇ  <code>'+_html_escape(username)+'</code>\nUsᴇʀ ID   <code>'+_html_escape(info["telegram_id"])+'</code>\nExᴘɪʀʏ    <code>'+_html_escape(_format_user_datetime(info.get("expires_at"))) + '</code>')
+            send(chat_id,'✨ USER ADDED\n\nUsername  <code>'+_html_escape(username)+'</code>\nUser ID   <code>'+_html_escape(info["telegram_id"])+'</code>\nExpiry    <code>'+_html_escape(_format_user_datetime(info.get("expires_at"))) + '</code>')
         else:
-            panel_send(uid,chat_id,"❌ "+str(result),[[btn("🔁 Try Again","users_add")],[btn("Back","users")]])
+            panel_send(uid,chat_id,str(result),[[btn("Try Again","users_add")],[btn("Back","users")]])
         return True
 
     if s.get("flow") == "users" and step in {"unblock","extend"}:
@@ -6018,7 +5236,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         ok,result=update_user_access(uid,target,text.strip(),step)
         _clear_session(uid)
         if ok:user_details_menu(chat_id,int(s.get("panel_mid") or 0),target)
-        else:panel_send(uid,chat_id,"❌ "+str(result),[[btn("Back",str(s.get("back") or "users"))]])
+        else:panel_send(uid,chat_id,str(result),[[btn("Back",str(s.get("back") or "users"))]])
         return True
 
 
@@ -6026,7 +5244,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         name_text,name_entities=_prepare_post_name_content(msg,100)
         value = name_text
         if not value:
-            send(chat_id, "⚠️ Post Name cannot be empty.")
+            send(chat_id, "Post Name cannot be empty.")
             return True
         pid = str(s.get("pid") or "")
         d = draft_load(pid, uid) if pid else None
@@ -6037,7 +5255,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         d["name_premium_emoji_ids"] = _post_name_premium_ids(d["name_entities"])
         if not draft_save(d):
             _clear_session(uid)
-            send(chat_id, "❌ Could not create the Post because MongoDB draft storage failed. Please try again.")
+            send(chat_id, "Could not create the Post because MongoDB draft storage failed. Please try again.")
             return True
         log_activity(uid, "draft_created", {"draft_id": d["id"], "name": value})
         _clear_session(uid)
@@ -6060,7 +5278,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             owner_settings._GRANTS.pop(uid, None)
             panel_send(uid, chat_id, _page_text("admin_root"), root_menu_rows(True))
             if not ok:
-                send(chat_id, f"❌ {err}")
+                send(chat_id, f"{err}")
             return True
 
         if step == "emoji_pack_add":
@@ -6086,7 +5304,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         name_text,name_entities=_prepare_post_name_content(msg,100)
         value = name_text
         if not value:
-            panel_send(uid,chat_id,"Nᴀᴍᴇ cannot be empty.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Name cannot be empty.",[[btn("Back",f"p_open:{pid}",style="primary")]])
             return True
         d["name"] = value
         d["name_entities"] = _valid_entities(value,name_entities)
@@ -6117,7 +5335,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             title_text = html_lib.unescape(re.sub(r"</?[A-Za-z][^>]*>", "", title_text))
             title_text = re.sub(r"[ \t]{2,}", " ", title_text).strip()
         if not title_text.strip():
-            panel_send(uid,chat_id,"Tɪᴛʟᴇ cannot be empty.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Title cannot be empty.",[[btn("Back",f"p_open:{pid}",style="primary")]])
             return True
         d["title"] = title_text
         d["title_entities"] = _valid_entities(title_text, title_entities)
@@ -6161,7 +5379,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         else:
             media = extract_media(msg)
             if not media:
-                panel_send(uid,chat_id,"Sᴇɴᴅ a photo, video, GIF/animation, audio, voice or document. Highest available photo size is selected automatically. For original, uncompressed quality, send media as a File/Document.",[[btn("Back",f"p_media:{pid}",style="primary")]])
+                panel_send(uid,chat_id,"Send a photo, video, GIF/animation, audio, voice or document. Highest available photo size is selected automatically. For original, uncompressed quality, send media as a File/Document.",[[btn("Back",f"p_media:{pid}",style="primary")]])
                 return True
             d["media_items"] = [media]
             d["media"] = copy.deepcopy(media)
@@ -6179,7 +5397,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             if mime_type.startswith("image/") and document.get("file_id"):
                 cover_file_id=str(document.get("file_id"))
         if not cover_file_id:
-            panel_send(uid,chat_id,"Sᴇɴᴅ a cover image as a photo or an image file/document.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Send a cover image as a photo or an image file/document.",[[btn("Back",f"p_open:{pid}",style="primary")]])
             return True
         d["edit_cover_file_id"]=cover_file_id
         d["edit_cover_document"]=not bool(msg.get("photo"))
@@ -6188,13 +5406,13 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         d["embed_url"] = ""
         media = extract_media(msg)
         if not media:
-            panel_send(uid,chat_id,"Sᴇɴᴅ the replacement media.",[[btn("Back",f"p_media:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Send the replacement media.",[[btn("Back",f"p_media:{pid}",style="primary")]])
             return True
         items = _media_items_get(d)
         try: idx = int(s.get("media_index"))
         except (TypeError,ValueError): idx = -1
         if idx < 0 or idx >= len(items):
-            panel_send(uid,chat_id,"Mᴇᴅɪᴀ item no longer exists.",[[btn("Back",f"p_media:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Media item no longer exists.",[[btn("Back",f"p_media:{pid}",style="primary")]])
             return True
         items[idx] = media
         d["media_items"] = items
@@ -6204,16 +5422,16 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         if step=="button_edit" and "|" in text:text=text.split("|",1)[0]
         parsed=parse_button_text(text,input_entities or [])
         if not parsed:
-            panel_send(uid,chat_id,"Bᴜᴛᴛᴏɴ Tᴇxᴛ cannot be empty.",[[btn("Back",f"p_buttons:{pid}",style="primary")]]);return True
+            panel_send(uid,chat_id,"Button Text cannot be empty.",[[btn("Back",f"p_buttons:{pid}",style="primary")]]);return True
         if step=="button_edit":
             i=_button_index_from_ref(d,str(s.get("row","")),str(s.get("button","")));old=_button_get(d,i) if i is not None else None
-            if old is None:return panel_send(uid,chat_id,"Bᴜᴛᴛᴏɴ no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
+            if old is None:return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
             parsed["kind"]=old.get("kind") or "callback";parsed["data"]=old.get("data") or ("noop:"+uuid.uuid4().hex[:8])
             if old.get("kind")=="copy":parsed["kind"]="copy";parsed["copy_text"]=str(old.get("copy_text") or "")[:256];parsed.pop("data",None)
             elif old.get("url"):parsed["kind"]="url";parsed["url"]=old["url"]
             if old.get("style") is not None:parsed["style"]=old["style"]
             elif d.get("button_default_style") in {"primary","success","danger"}:parsed["style"]=d["button_default_style"]
-            if not _button_replace(d,i,parsed):return panel_send(uid,chat_id,"Bᴜᴛᴛᴏɴ no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
+            if not _button_replace(d,i,parsed):return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
         else:
             parsed["kind"]="callback";parsed["data"]="noop:"+uuid.uuid4().hex[:8]
             default_style=str(d.get("button_default_style") or "")
@@ -6225,7 +5443,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         i=_button_index_from_ref(d,str(s.get("row","")),str(s.get("button","")))
         b=_button_get(d,i) if i is not None else None
         if b is None:
-            return panel_send(uid,chat_id,"Bᴜᴛᴛᴏɴ no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
+            return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
         if raw_value.lower()=="none":
             b.pop("url",None)
             b["kind"]="callback"
@@ -6238,16 +5456,16 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             b.pop("data",None)
         else:
             ri=s.get("row",""); bi=s.get("button","")
-            return panel_send(uid,chat_id,"Sᴇɴᴅ a valid link (https://, http://, tg://, t.me/, www. or a bare domain), or send Nᴏɴᴇ to remove the link.",[[btn("Back",f"p_btn_edit:{pid}:{ri}:{bi}",style="primary")]])
+            return panel_send(uid,chat_id,"Send a valid link (https://, http://, tg://, t.me/, www. or a bare domain), or send None to remove the link.",[[btn("Back",f"p_btn_edit:{pid}:{ri}:{bi}",style="primary")]])
     elif step == "button_copy":
         value=text.strip()
         i=_button_index_from_ref(d,str(s.get("row","")),str(s.get("button","")))
         b=_button_get(d,i) if i is not None else None
         if b is None:
-            return panel_send(uid,chat_id,"Bᴜᴛᴛᴏɴ no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
+            return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
         if not value or len(value)>256:
             ri=s.get("row",""); bi=s.get("button","")
-            return panel_send(uid,chat_id,"Cᴏᴘʏ Tᴇxᴛ must be 1-256 characters.",[[btn("Back",f"p_btn_edit:{pid}:{ri}:{bi}",style="primary")]])
+            return panel_send(uid,chat_id,"Copy Text must be 1-256 characters.",[[btn("Back",f"p_btn_edit:{pid}:{ri}:{bi}",style="primary")]])
         b["kind"]="copy"
         b["copy_text"]=value[:256]
         b.pop("url",None)
@@ -6257,36 +5475,35 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         dtype = s.get("target_type")
         if dtype == "user":
             if not re.fullmatch(r"\d{1,20}", value):
-                panel_send(uid,chat_id,"Sᴇɴᴅ a valid numeric Telegram User ID.",[[btn("Back",f"p_dest:{d['id']}",style="primary")]])
+                panel_send(uid,chat_id,"Send a valid numeric Telegram User ID.",[[btn("Back",f"p_dest:{d['id']}",style="primary")]])
                 return True
             d["target"] = value
             d["target_link"] = ""
         else:
-            # Channel delivery accepts ONLY numeric channel IDs.
-            # Both 100... and -100... are accepted and normalized to -100....
-            channel_id=value
-            if not re.fullmatch(r"-?\d{5,20}",channel_id):
-                panel_send(uid,chat_id,"Sᴇɴᴅ a valid numeric Cʜᴀɴɴᴇʟ ID.\nExᴀᴍᴘʟᴇ: <code>1001875503950</code> or <code>-1001875503950</code>",[[btn("Back",f"p_dest:{pid}",style="primary")]])
+            try:
+                selected = destination_picker.selection(tg, uid, s, msg)
+                if not selected:
+                    raise ValueError("Send a chat link, a chat ID or a forwarded post with its source.")
+                kind = destination_picker.selected_kind(s, selected.get("request_id"))
+                if kind not in {"channel", "group"} or (dtype in {"channel", "group"} and dtype != kind):
+                    raise ValueError("Select a matching channel or group.")
+            except ValueError as exc:
+                send(chat_id, str(exc))
                 return True
-            if channel_id.startswith("100"):
-                channel_id="-"+channel_id
-            if not channel_id.startswith("-100"):
-                panel_send(uid,chat_id,"Sᴇɴᴅ a valid Cʜᴀɴɴᴇʟ ID starting with 100 or -100.",[[btn("Back",f"p_dest:{pid}",style="primary")]])
-                return True
-            d["target_link"]=""
-            d["target"]=channel_id
+            dtype = kind
+            d["target_link"] = ""
+            d["target"] = str(selected["chat_id"])
+            d["target_name"] = selected.get("title") or ""
         d["target_type"] = dtype
     else:
         return False
 
     if step in {"media","media_replace","title"} and _media_items_get(d) and d.get("buttons_mode")=="rich":
         d["buttons_mode"]="inline"
-    if step in {"title", "button_add", "button_edit"}:
-        _title_emoji_panel_clear(uid, chat_id)
     if step in {"name", "title", "media", "media_replace", "edit_cover", "button_add", "button_edit", "button_link", "button_copy", "destination"}:
         d["updated_at"]=time.time()
         if not draft_save(d):
-            panel_send(uid,chat_id,"Dʀᴀғᴛ could not be saved.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Draft could not be saved.",[[btn("Back",f"p_open:{pid}",style="primary")]])
             return True
         log_activity(uid,"draft_updated",{"draft_id":pid,"step":str(step)})
         _delete_admin_input_async(chat_id, msg.get("message_id"))
@@ -6294,7 +5511,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         return True
     d["updated_at"] = time.time()
     if not draft_save(d):
-        panel_send(uid,chat_id,"Dʀᴀғᴛ could not be saved.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+        panel_send(uid,chat_id,"Draft could not be saved.",[[btn("Back",f"p_open:{pid}",style="primary")]])
         return True
     log_activity(uid, "draft_updated", {"draft_id": pid, "step": str(step)})
     _delete_admin_input_async(chat_id, msg.get("message_id"))
@@ -6419,15 +5636,10 @@ def parse_button_text(text, entities=None):
     if not raw:
         return None
     incoming = [dict(e) for e in (entities or []) if isinstance(e, dict) and e.get("type")]
-    valid_ids = {str(item_id) for item_id, _ in _available_button_emojis()}
     emoji_id = ""
     code_match = re.match(r"^\s*\{(\d{5,30})\}", raw)
     if code_match:
-        candidate=str(code_match.group(1))
-        if candidate not in valid_ids:
-            return None
-        emoji_id=candidate
-        raw=raw[code_match.end():]
+        return None  # Retired pack codes are not Telegram entities.
     else:
         leading=len(raw)-len(raw.lstrip())
         for entity in sorted(incoming,key=lambda e:int(e.get("offset",0) or 0)):
@@ -6439,7 +5651,7 @@ def parse_button_text(text, entities=None):
             except Exception:
                 continue
             candidate=str(entity.get("custom_emoji_id") or "").strip()
-            if candidate.isdigit() and candidate in valid_ids and start==leading and end>start:
+            if candidate.isdigit() and start==leading and end>start:
                 emoji_id=candidate
                 raw=raw[:start]+raw[end:]
                 break
@@ -6466,22 +5678,12 @@ def parse_button(text, entities=None):
     if not label or not dest:
         return None
 
-    # Premium emoji codes may appear anywhere inside Button Text.
-    code_matches = list(re.finditer(r"\{(\d{5,30})\}", label))
-    emoji_id = str(code_matches[0].group(1)) if code_matches else ""
-    if code_matches:
-        label = re.sub(r"\{\d{5,30}\}", "", label)
-    else:
-        label, entity_emoji_id = _strip_custom_emoji_entities(label, entities or [])
-        emoji_id = entity_emoji_id or ""
-    label = re.sub(r"\s{2,}", " ", label).strip()[:64]
+    if re.search(r"\{\d{5,30}\}", label):
+        return None
+    label, emoji_id = _strip_custom_emoji_entities(label, entities or [])
+    label = label.strip()[:64]
     if not label:
         return None
-
-    if code_matches:
-        valid_ids = {item_id for item_id, _ in _available_button_emojis()}
-        if emoji_id and emoji_id not in valid_ids:
-            return None
 
     out = {"text":label, "key":"b2_" + uuid.uuid4().hex[:10]}
     if emoji_id:
@@ -6514,7 +5716,7 @@ def publish(uid,chat_id,d):
 def _execute_post_action_confirmation(uid,chat_id,d):
     pending=_session(uid).get("confirm_pending") or {}
     if pending.get("kind")!="post_action" or str(pending.get("pid"))!=str(d.get("id")):
-        return panel_send(uid,chat_id,"Cᴏɴғɪʀᴍᴀᴛɪᴏɴ expired.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
+        return panel_send(uid,chat_id,"Confirmation expired.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
     action=str(pending.get("action") or "")
     try:
         if action=="media_remove":
@@ -6526,19 +5728,19 @@ def _execute_post_action_confirmation(uid,chat_id,d):
             try: idx=int(pending.get("media_index"))
             except (TypeError,ValueError): idx=-1
             if idx < 0 or idx >= len(items):
-                return panel_send(uid,chat_id,"Mᴇᴅɪᴀ item no longer exists.",[[btn("Back",f"p_media:{d['id']}",style="primary")]])
+                return panel_send(uid,chat_id,"Media item no longer exists.",[[btn("Back",f"p_media:{d['id']}",style="primary")]])
             items.pop(idx)
             d["media_items"]=items
             d["media"]=copy.deepcopy(items[0]) if items else None
         elif action=="color_set":
             i=_button_index_from_ref(d,str(pending.get("row","")),str(pending.get("button","")));bb=_button_get(d,i) if i is not None else None
-            if bb is None:return panel_send(uid,chat_id,"Bᴜᴛᴛᴏɴ no longer exists.",[[btn("Back",f"p_buttons:{d['id']}",style="primary")]])
+            if bb is None:return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{d['id']}",style="primary")]])
             style=str(pending.get("style") or "none");bb.pop("style",None) if style=="none" else bb.__setitem__("style",style);_button_state_sync(d)
         elif action=="row_format_set":
-            if not _button_apply_row_format(d,pending.get("row_index"),pending.get("button_format")):return panel_send(uid,chat_id,"Iɴᴠᴀʟɪᴅ button row format.",[[btn("Back",f"p_button_format:{d['id']}",style="primary")]])
+            if not _button_apply_row_format(d,pending.get("row_index"),pending.get("button_format")):return panel_send(uid,chat_id,"Invalid button row format.",[[btn("Back",f"p_button_format:{d['id']}",style="primary")]])
         elif action=="emoji_set":
             i=_button_index_from_ref(d,str(pending.get("row","")),str(pending.get("button","")));bb=_button_get(d,i) if i is not None else None
-            if bb is None:return panel_send(uid,chat_id,"Bᴜᴛᴛᴏɴ no longer exists.",[[btn("Back",f"p_buttons:{d['id']}",style="primary")]])
+            if bb is None:return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{d['id']}",style="primary")]])
             eid=str(pending["emoji_id"]).strip()
             bb["custom_emoji_ids"]=[eid]
             bb["custom_emoji_id"]=eid
@@ -6547,7 +5749,7 @@ def _execute_post_action_confirmation(uid,chat_id,d):
             _button_state_sync(d)
         elif action=="emoji_clear":
             i=_button_index_from_ref(d,str(pending.get("row","")),str(pending.get("button","")));bb=_button_get(d,i) if i is not None else None
-            if bb is None:return panel_send(uid,chat_id,"Bᴜᴛᴛᴏɴ no longer exists.",[[btn("Back",f"p_buttons:{d['id']}",style="primary")]])
+            if bb is None:return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{d['id']}",style="primary")]])
             bb.pop("custom_emoji_id",None)
             bb.pop("custom_emoji_ids",None)
             bb.pop("premium_emoji_fallbacks",None)
@@ -6557,10 +5759,10 @@ def _execute_post_action_confirmation(uid,chat_id,d):
                 bb["text"]=plain
                 bb.pop("rich_text",None)
             _button_state_sync(d)
-        else:return panel_send(uid,chat_id,"Uɴᴋɴᴏᴡɴ action.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
+        else:return panel_send(uid,chat_id,"Unknown action.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
         d["updated_at"]=time.time()
         if not draft_save(d):
-            return panel_send(uid,chat_id,"Fᴀɪʟᴇᴅ to save the change.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
+            return panel_send(uid,chat_id,"Failed to save the change.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
         log_activity(uid,"draft_action_confirmed",{"draft_id":d["id"],"action":action})
         return_cb=str(pending.get("return_cb") or f"p_open:{d['id']}")
         state=_session(uid); state["return_cb"]=return_cb; _set_session(uid,state)
@@ -6568,7 +5770,7 @@ def _execute_post_action_confirmation(uid,chat_id,d):
         return True
     except Exception as exc:
         print(f"POST ACTION CONFIRM ERROR uid={uid} action={action}: {exc}",flush=True)
-        return panel_send(uid,chat_id,"Fᴀɪʟᴇᴅ to complete the action.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
+        return panel_send(uid,chat_id,"Failed to complete the action.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
 
 
 
@@ -6766,9 +5968,16 @@ def _publish_new(uid,d,target,preview_chat_id=None,count_value=None,update_count
 def _execute_publish_confirmation(uid,chat_id,d):
     pending=_session(uid).get("confirm_pending") or {}
     targets=pending.get("targets") if isinstance(pending.get("targets"),list) else _destination_targets(d)
-    targets=[x for x in targets if isinstance(x,dict) and _resolve_post_target(str(x.get("resolved") or x.get("id") or ""),"user" if x.get("type")=="user" else "chat")]
-    if not 1<=len(targets)<=10:
-        _clear_session(uid); return panel_send(uid,chat_id,"Set between 1 and 10 valid destinations before publishing.",[[btn("Back",f"p_dest:{d['id']}")]])
+    valid = {}
+    for item in targets:
+        if not isinstance(item, dict):
+            continue
+        resolved = _resolve_post_target(item.get("resolved") or item.get("id"), item.get("type") or "chat")
+        if resolved:
+            valid.setdefault(str(resolved), dict(item, resolved=resolved))
+    targets = list(valid.values())
+    if not 1<=len(targets)<=MAX_DESTINATIONS:
+        _clear_session(uid); return panel_send(uid,chat_id,"Set between 1 and 25 valid destinations before publishing.",[[btn("Back",f"p_dest:{d['id']}")]])
     if not publish_payload(d,str(targets[0].get("resolved") or targets[0].get("id") or ""),preview=True):
         _clear_session(uid); return panel_send(uid,chat_id,"Nothing to deliver.",[[btn("Back",f"p_open:{d['id']}")]])
     # A single Publish action represents one post, even when delivered to
@@ -6780,14 +5989,22 @@ def _execute_publish_confirmation(uid,chat_id,d):
     # Refresh the Builder preview once, then publish independent draft snapshots
     # concurrently so every selected destination receives the same payload at once.
     _builder_preview_refresh(uid, chat_id, d)
+    cancel_event = telegram_limits.current_event()
     def _deliver_target(item):
         target = str(item.get("resolved") or item.get("id") or "")
         draft_copy = copy.deepcopy(d)
-        result = _publish_new(
-            uid, draft_copy, target, preview_chat_id=chat_id,
-            count_value=shared_count, update_count=False,
-            refresh_preview=False, persist=False,
-        )
+        try:
+            with telegram_limits.cancellable(cancel_event):
+                telegram_limits.check_pending()
+                result = _publish_new(
+                    uid, draft_copy, target, preview_chat_id=chat_id,
+                    count_value=shared_count, update_count=False,
+                    refresh_preview=False, persist=False,
+                )
+        except telegram_limits.OperationCancelled:
+            result = {"ok": False, "description": "Cancelled."}
+        except Exception:
+            result = {"ok": False, "description": "Delivery uncertain. Check the destination before resending."}
         return target, result, draft_copy
 
     successes=[]; failures=[]; delivered_snapshots=[]
@@ -6795,7 +6012,9 @@ def _execute_publish_confirmation(uid,chat_id,d):
         futures=[pool.submit(_deliver_target, item) for item in targets]
         for future in futures:
             target, result, draft_copy = future.result()
-            if result.get("ok"):
+            if result.get("uncertain") or int(result.get("error_code") or 0) >= 500:
+                failures.append((target, "Delivery uncertain. Check this chat before resending."))
+            elif result.get("ok"):
                 successes.append(target)
                 delivered_snapshots.append(draft_copy)
                 log_activity(uid,"post_published",{"draft_id":d.get("id"),"target":target,"action":"new"})
@@ -6811,6 +6030,7 @@ def _execute_publish_confirmation(uid,chat_id,d):
             d["title_count"] = shared_count
         if not draft_save(d):
             print(f"POST COUNT/DELIVERY SAVE FAILED uid={uid} draft={d.get('id')}", flush=True)
+    telegram_limits.check_pending()
     _clear_session(uid)
     if not failures:
         result = builder(chat_id, 0, d)
@@ -6869,7 +6089,15 @@ def callback(cq):
         return
     old = getattr(TG_LOCAL, "private_uid", None)
     TG_LOCAL.private_uid = uid
+    scope, sep, action = data.partition("/")
+    if sep and scope in DIRECT_ROUTES:
+        TG_LOCAL.direct_page = DIRECT_ROUTES[scope]
+        data = action
+        cq = dict(cq, data=action)
     try:
+        if not active and mid and is_admin(uid) and chat.get("type") == "private" and data.startswith(("ongoing:", "scan:", "cfg:", "details:")):
+            _remember_panel(uid, cid, mid)
+            active = (uid, mid)
         if data in {"details:chats", "details:accounts"}:
             if is_admin(uid) and chat.get("type") == "private" and active == (uid, mid):
                 if uid in PICKER_ANCHORS:
@@ -6908,19 +6136,11 @@ def callback(cq):
             if is_admin(uid):
                 _cancel_user_feature_workflows(uid, cid)
             if data == "ui:exit":
-                cq = dict(cq, data=PAGE_PARENTS.get(cid, "root"))
-                data = cq["data"]
-            PAGE_PARENTS.pop(cid, None)
-            if data == "root":
-                DIRECT_PAGES.pop(cid, None)
-        elif data.startswith(("admin_feature:", "settings_feature:")) or data in {"post", "font", "users", "nonuser_message"}:
-            parent = "settings" if (data.startswith("settings_feature:") or
-                _page_key(message.get("text")) == "BOTSETTINGS" or
-                DIRECT_PAGES.get(cid) == "BOTSETTINGS") else PAGE_PARENTS.get(cid, "root")
-            PAGE_PARENTS[cid] = parent
+                cq = dict(cq, data="root")
         return _callback_impl(cq)
     finally:
         TG_LOCAL.menu_task_mid = None
+        TG_LOCAL.direct_page = None
         TG_LOCAL.private_uid = old
 
 
@@ -6952,7 +6172,7 @@ def _callback_impl(cq):
         expected = "/nonuser_message_settings" if data == "nonuser_message" else "/access_settings"
         if not is_admin(uid) or cid != uid or owner_settings._GRANTS.get(uid) != expected:
             return
-    if data.startswith(("scan:", "scam:", "addadmin_")):
+    if data.startswith(("scan:", "addadmin_")):
         expected = "/add_admin" if data.startswith("addadmin_") else "/replace_links"
         if not is_admin(uid) or cid != uid or owner_settings._GRANTS.get(uid) != expected:
             return
@@ -7067,48 +6287,15 @@ def _callback_impl(cq):
         _clear_session(uid)
     if mid:
         active = _active_panel_for_chat(cid)
-        title_panel = _title_emoji_panel_get(uid)
-        if title_panel and int(mid) == int(title_panel):
-            pass
-        elif active and active[1] != mid:
+        if active and active[1] != mid:
             return
-        else:
-            _remember_panel(uid, cid, mid)
-        # Only title/button-text editing is allowed to keep a second temporary
-        # Emoji panel. Any other navigation removes that temporary panel.
-        if title_panel and int(mid) != int(title_panel) and not data.startswith("p_title_emojipack:"):
-            _title_emoji_panel_clear(uid, cid)
-
-    if data.startswith("p_title_emojis:"):
-        pid = data.split(":", 1)[1]
-        d = draft_load(pid, uid)
-        if d:
-            title_emoji_panel(uid, cid, d)
-        return
-    if data.startswith("p_title_emojipack:"):
-        parts = data.split(":")
-        if len(parts) != 4:
-            return
-        pid, key = parts[1], parts[2]
-        try:
-            page = int(parts[3])
-        except ValueError:
-            page = 1
-        d = draft_load(pid, uid)
-        if not d:
-            _title_emoji_panel_clear(uid, cid)
-            return
-        slug, pack = _emoji_pack_from_callback_key(_emoji_packs(), key)
-        if slug and isinstance(pack, dict):
-            title_emoji_pack_detail(uid, cid, d, slug, pack, page)
-        return
+        _remember_panel(uid, cid, mid)
+    if data.startswith(("emoji_pack", "p_title_emoji", "p_emoji")):
+        return answer(cq.get("id"), "Emoji packs are no longer available.")
     if data == "nonuser_message":
         if not is_admin(uid):
             return
         return nonuser_settings(uid, mid)
-    if data == "emoji_packs" or data == "emoji_pack_add" or data.startswith(("emoji_pack:", "emoji_pack_view:", "emoji_pack_remove:", "emoji_pack_remove_confirm:", "emoji_pack_noop:")):
-        emoji_packs_menu(cid, mid); return
-
     if data == "users":
         if not is_admin(uid):
             answer(cq.get("id"), "Not authorized.", True); return
@@ -7120,7 +6307,7 @@ def _callback_impl(cq):
         if _save_setting("public_mode",enabled,uid) and _sync_public_mode_users(enabled):
             users_menu(cid,mid)
         else:
-            edit(cid,mid,"Pᴜʙʟɪᴄ Mᴏᴅᴇ ᴄᴏᴜʟᴅ ɴᴏᴛ ʙᴇ sᴀᴠᴇᴅ.",[[btn("Back","users")]])
+            edit(cid,mid,"Public Mode could not be saved.",[[btn("Back","users")]])
         return
     if data == "users_add":
         if not is_admin(uid):
@@ -7130,7 +6317,7 @@ def _callback_impl(cq):
         if not is_admin(uid):
             answer(cq.get("id"), "Not authorized.", True); return
         _prompt(uid, "users", "add", mid=mid)
-        edit(cid, mid, "➕ ADD USER\n\nSend the numeric Telegram User ID.", [[btn("Back", "users_add")]])
+        edit(cid, mid, "ADD USER\n\nSend the numeric Telegram User ID.", [[btn("Back", "users_add")]])
         return
     if data == "users_active":
         if not is_admin(uid): return
@@ -7150,14 +6337,14 @@ def _callback_impl(cq):
         target=int(data.split(":",1)[1]); row=_user_row(target)
         if not row or row.get("is_root_admin"): return users_list_menu(cid,mid)
         name=" ".join(x for x in [row.get("first_name"),row.get("last_name")] if x) or str(target)
-        edit(cid,mid,f'<tg-emoji emoji-id="5879896690210639947">🗑</tg-emoji> Cᴏɴғɪʀᴍ Bʟᴏᴄᴋ\n━━━━━━━━━━━━━━━━━━\n\nBʟᴏᴄᴋ <code>{_html_escape(name)}</code> (<code>{target}</code>)?\n\nUѕᴇʀ Dᴀᴛᴀ Wɪʟʟ Rᴇᴍᴀɪɴ Sᴀᴠᴇᴅ.',[[btn("Block",f"user_block:{target}",style="danger")],[btn("Cancel",f"user_open:{target}",style="primary")]])
+        edit(cid,mid,f'Confirm Block\n━━━━━━━━━━━━━━━━━━\n\nBlock <code>{_html_escape(name)}</code> (<code>{target}</code>)?\n\nUser Data Will Remain Saved.',[[btn("Block",f"user_block:{target}",style="danger")],[btn("Cancel",f"user_open:{target}",style="primary")]])
         return
     if data.startswith("user_block:"):
         if not is_admin(uid): return
         target=int(data.split(":",1)[1])
         ok,err=block_user_access(uid,target)
         if ok:user_details_menu(cid,mid,target)
-        else:edit(cid,mid,"❌ "+str(err),[[btn("Back","users")]])
+        else:edit(cid,mid,""+str(err),[[btn("Back","users")]])
         return
     if data.startswith("user_unblock:"):
         if not is_admin(uid): return
@@ -7188,7 +6375,7 @@ def _callback_impl(cq):
         if ok:
             users_list_menu(cid, mid)
         else:
-            edit(cid, mid, f"❌ {err}", [[btn("Back", "users")]])
+            edit(cid, mid, f"{err}", [[btn("Back", "users")]])
         return
     if data == "root":
         admin_root(cid, mid, is_admin(uid)); return
@@ -7220,10 +6407,10 @@ def _callback_impl(cq):
         # leave before entering a name, the draft still exists and can be resumed.
         d = new_draft(uid)
         if not draft_save(d):
-            edit(cid, mid, "❌ Could not create the Post because draft storage failed. Please try again.", [[btn("Back", "post")]])
+            edit(cid, mid, "Could not create the Post because draft storage failed. Please try again.", [[btn("Back", "post")]])
             return
         _prompt(uid, "post_new", "name", mid=mid, pid=d["id"])
-        edit(cid, mid, '<tg-emoji emoji-id="5210683855702354045">🖋</tg-emoji> NAME\n\nSᴇᴛ ᴛʜᴇ Pᴏsᴛ Nᴀᴍᴇ.', [[btn("Back", "post")]])
+        edit(cid, mid, 'NAME\n\nSet the Post Name.', [[btn("Back", "post")]])
         return
     if data == "post_drafts":
         drafts_menu(cid, mid, uid); return
@@ -7388,7 +6575,7 @@ def _callback_impl(cq):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid)
         if d:
             _prompt(uid,"post","media",mid=mid,pid=pid,return_cb=f"p_open:{pid}")
-            edit(cid,mid,"➕ ADD MEDIA\n\nSend media one by one; use Back when finished.",[[btn("Back",f"p_media:{pid}")]])
+            edit(cid,mid,"ADD MEDIA\n\nSend media one by one; use Back when finished.",[[btn("Back",f"p_media:{pid}")]])
         return
     if data.startswith("p_media_remove_menu:"):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid)
@@ -7470,26 +6657,6 @@ def _callback_impl(cq):
     if data.startswith("p_media_remove:"):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid)
         if d: _apply_post_action_without_confirmation(uid,cid,d,{"kind":"post_action","action":"media_remove","pid":pid,"return_cb":f"p_open:{pid}"})
-        return
-    if data.startswith("p_emojis:"):
-        pid=data.split(":",1)[1]
-        d=draft_load(pid, uid)
-        if d: post_emojis_menu(cid,mid,d,1)
-        return
-    if data.startswith("p_emojipack:"):
-        parts=data.split(":")
-        if len(parts)!=4: return
-        pid,key=parts[1],parts[2]
-        try: page=int(parts[3])
-        except ValueError: page=1
-        d=draft_load(pid,uid)
-        if not d:
-            post_menu(cid,mid); return
-        packs=_emoji_packs()
-        slug,pack=_emoji_pack_from_callback_key(packs,key)
-        if not slug or not isinstance(pack,dict):
-            post_emojis_menu(cid,mid,d,1); return
-        post_emoji_pack_detail(cid,mid,d,slug,pack,page)
         return
     if data.startswith("p_btn_links:"):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid)
@@ -7584,7 +6751,7 @@ def _callback_impl(cq):
             if i is not None:
                 _button_remove(d,i);d["updated_at"]=time.time()
                 if draft_save(d):_post_return(uid,cid,d,fallback=f"p_buttons:{pid}")
-                else:panel_send(uid,cid,"Fᴀɪʟᴇᴅ to remove the Button.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
+                else:panel_send(uid,cid,"Failed to remove the Button.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
         return
     if data.startswith("p_all_color:"):
         pid=data.split(":",1)[1];d=draft_load(pid,uid)
@@ -7829,7 +6996,7 @@ def _callback_impl(cq):
                 _clear_session(uid)
                 post_menu(cid,mid)
             else:
-                panel_send(uid,cid,"<tg-emoji emoji-id=\"5210952531676504517\">❌</tg-emoji> Fᴀɪʟᴇᴅ to delete the Draft.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+                panel_send(uid,cid,"Failed to delete the Draft.",[[btn("Back",f"p_open:{pid}",style="primary")]])
         return
     if data.startswith("p_delete_confirm:"):
         pid=data.split(":",1)[1]
@@ -7839,7 +7006,7 @@ def _callback_impl(cq):
             _clear_session(uid)
             post_menu(cid,mid)
         else:
-            panel_send(uid,cid,"<tg-emoji emoji-id=\"5210952531676504517\">❌</tg-emoji> Fᴀɪʟᴇᴅ to delete the Draft.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+            panel_send(uid,cid,"Failed to delete the Draft.",[[btn("Back",f"p_open:{pid}",style="primary")]])
         return
 
 
@@ -7850,6 +7017,8 @@ def _callback_impl(cq):
 # prevent the core bot from starting.
 try:
     from features import anime as _anime_feature
+    if supabase:
+        _anime_feature.configure_storage(supabase.raw_db)
 except Exception as _anime_import_error:
     _anime_feature = None
     print(f"ANIME FEATURE IMPORT ERROR: {_anime_import_error}", flush=True)
@@ -7868,6 +7037,8 @@ except Exception as _fake_import_error:
 
 try:
     from features import change as _change_feature
+    if supabase:
+        _change_feature.configure_storage(supabase.raw_db)
 except Exception as _change_import_error:
     _change_feature = None
     print(f"CHANGE FEATURE IMPORT ERROR: {_change_import_error}", flush=True)
@@ -7912,7 +7083,6 @@ except Exception as _allpromo_import_error:
 if _forward_feature:
     try:
         _forward_feature.set_source_markup_lookup(_lookup_source_keyboard)
-        _forward_feature.set_source_markup_range_lookup(_lookup_source_keyboards)
     except Exception as _keyboard_lookup_error:
         print(f"SOURCE KEYBOARD LOOKUP SETUP ERROR: {_keyboard_lookup_error}", flush=True)
 
@@ -7931,7 +7101,7 @@ if _scan_feature:
         _scan_feature.set_source_markup_lookup(_lookup_source_keyboard)
         _scan_feature.set_retry_transport(tg)
         if supabase:
-            _scan_feature.set_storage(supabase.db)
+            _scan_feature.set_storage(supabase.db, ADMIN_IDS)
     except Exception as _scan_keyboard_error:
         print(f"SCAN FEATURE STORAGE/RETRY SETUP ERROR: {_scan_keyboard_error}", flush=True)
 
@@ -8035,6 +7205,8 @@ def process_message(msg):
     mid = int(msg.get("message_id") or 0)
     try:
         TG_LOCAL.opening_feature = bool(command and command != "/done")
+        TG_LOCAL.direct_page = {"/post": "POST", "/settings": "BOTSETTINGS", "/font_changer": "FONT",
+                                "/ong_settings": "ONGOINGSETTINGS", "/access_settings": "USERS"}.get(command)
         if command and not getattr(TG_LOCAL, "menu_task_mid", None):
             TG_LOCAL.pending_command = {"uid": uid, "command_mid": mid, "deferred": {mid} if mid else set(),
                                         "prompt_first": True,
@@ -8087,6 +7259,7 @@ def process_message(msg):
         return _process_message_impl(msg)
     finally:
         TG_LOCAL.opening_feature = False
+        TG_LOCAL.direct_page = None
         TG_LOCAL.retired_command = None
         TG_LOCAL.pending_command = before
         TG_LOCAL.private_uid = old
@@ -8126,13 +7299,6 @@ def _process_message_impl(msg):
             print(f"SOURCE KEYBOARD CACHE ERROR chat={cid}: {cache_exc}", flush=True)
     if str((msg.get("chat") or {}).get("type") or "") == "channel":
         _save_source_keyboard(msg)
-    if _anime_feature and callable(getattr(_anime_feature, "handle_group_message", None)):
-        try:
-            if _anime_feature.handle_group_message(msg, tg, ADMIN_IDS):
-                return
-        except Exception as anime_group_exc:
-            print(f"ANIME GROUP LINK CAPTURE ERROR chat={cid}: {type(anime_group_exc).__name__}: {anime_group_exc}", flush=True)
-            traceback.print_exc()
     is_private_admin_input = (
         str((msg.get("chat") or {}).get("type") or "") == "private"
         and uid in ADMIN_IDS
@@ -8377,7 +7543,7 @@ def _process_message_impl(msg):
             traceback.print_exc()
             if is_slash_command and incoming_text.split(maxsplit=1)[0].split("@", 1)[0].lower() == "/change":
                 try:
-                    tg("sendMessage", {"chat_id": cid, "text": "⚠️ Could not start /change. The error was logged; please try again shortly."})
+                    tg("sendMessage", {"chat_id": cid, "text": "Could not start /change. The error was logged; please try again shortly."})
                 except Exception:
                     pass
     # /add_admin owns its user and chat pickers; route shared-user/chat updates
@@ -8406,7 +7572,7 @@ def _process_message_impl(msg):
             tg("deleteMessage", {"chat_id": cid, "message_id": int(msg.get("message_id") or 0)})
         except Exception:
             pass
-    # Root admins must never wait on the Supabase public-mode setting before
+    # Root admins must never wait on the MongoDB public-mode setting before
     # reaching /start or other admin commands. The admin check is local and
     # should bypass this database-backed gate entirely.
     if not is_admin(uid) and _public_mode():
@@ -9007,20 +8173,6 @@ def health():
 # handlers remain behind a compatibility boundary to preserve behavior safely.
 import asyncio
 from aiogram import Bot as AiogramBot, Dispatcher as AiogramDispatcher, Router as AiogramRouter
-from aiogram.types import Update as AiogramUpdate, BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat, BotCommandScopeDefault
-
-_AIROGRAM_BOT = None
-_AIROGRAM_DISPATCHER = None
-_AIROGRAM_LOOP = None
-_AIROGRAM_LOOP_THREAD = None
-_AIROGRAM_START_LOCK = threading.RLock()
-_AIROGRAM_POLLING_TASK = None
-
-
-# Aiogram 3 owns Telegram update parsing and transport. Existing business
-# handlers remain behind a compatibility boundary to preserve behavior safely.
-import asyncio
-from aiogram import Bot as AiogramBot, Dispatcher as AiogramDispatcher, Router as AiogramRouter
 from aiogram.types import Update as AiogramUpdate, Message as AiogramMessage, CallbackQuery as AiogramCallbackQuery, BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat, BotCommandScopeDefault
 
 _AIROGRAM_BOT = None
@@ -9168,13 +8320,20 @@ def _process_update(data):
             print(f"PROCESS SKIPPED: stale queued update uid={uid} generation={generation}", flush=True)
             return
         with _update_user_lock(uid):
-            if _process_generation(uid) != generation:
-                raise _ProcessCancelled()
-            if data.get("callback_query"):
-                callback(data["callback_query"])
-            elif data.get("message") or data.get("channel_post") or data.get("edited_channel_post"):
-                process_message(data.get("message") or data.get("channel_post") or data.get("edited_channel_post"))
-    except _ProcessCancelled:
+            with PROCESS_GENERATIONS_LOCK:
+                if _process_generation(uid) != generation:
+                    raise _ProcessCancelled()
+                event = ACTIVE_OPERATIONS[uid] = threading.Event()
+            try:
+                with telegram_limits.cancellable(event):
+                    if data.get("callback_query"):
+                        callback(data["callback_query"])
+                    elif data.get("message") or data.get("channel_post") or data.get("edited_channel_post"):
+                        process_message(data.get("message") or data.get("channel_post") or data.get("edited_channel_post"))
+            finally:
+                with PROCESS_GENERATIONS_LOCK:
+                    ACTIVE_OPERATIONS.pop(uid, None)
+    except (_ProcessCancelled, telegram_limits.OperationCancelled):
         print(f"PROCESS CANCELLED: uid={uid} generation={generation} reason=new_command", flush=True)
     except BaseException as exc:
         if type(exc).__name__ in {"_ChangeProcessCancelled"}:
@@ -9272,7 +8431,7 @@ async def _register_user_command_scope(uid, allowed=True):
         return
     try:
         if allowed:
-            commands = [BotCommand(command=command, description=description if command == "start" else _fontpost_small_caps(description)) for command, description in BOT_COMMANDS]
+            commands = [BotCommand(command=command, description=description if command == "start" else ui_format.small_caps(description)) for command, description in BOT_COMMANDS]
         else:
             commands = [BotCommand(command="start", description="Hᴇʟʟᴏ Wᴏʀʟᴅ ✨")]
         await _AIROGRAM_BOT.set_my_commands(commands, scope=BotCommandScopeChat(chat_id=uid))
@@ -9531,8 +8690,6 @@ def _initialize_cleanup_schedule():
             print("SCHEDULE INIT: transient cleanup only", flush=True)
         except Exception as exc:
             print(f"SCHEDULE INIT ERROR: {type(exc).__name__}: {exc}", flush=True)
-
-
 
 
 def _initialize_background_services():

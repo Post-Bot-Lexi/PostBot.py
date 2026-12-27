@@ -3,7 +3,9 @@ import copy
 import html
 import re
 from core import telegram_limits
+from ui import formatting
 import threading
+from ui.formatting import button_label
 import time
 
 _LOCK = threading.RLock()
@@ -16,33 +18,21 @@ _TG_RE = re.compile(r"(?i)(tg://resolve\?[^#\s]*?\bdomain=)([A-Za-z0-9_]{5,})")
 _SOURCE_MARKUP_LOOKUP = None
 
 _STORAGE = None
+_WORK = {}
 _RETRY_LIMIT = 3
 _RETRY_DELAY = 20
 
 
-def set_storage(db):
+def set_storage(db, owners=None):
     """Attach MongoDB collection and restore unfinished admin scans after restart."""
     global _STORAGE
     _STORAGE = db["scan_tasks"] if db is not None else None
     if _STORAGE is None:
         return
-    # Migrate unfinished tasks created by the former feature name.
-    try:
-        legacy_storage = db["scam_tasks"]
-        for legacy_doc in legacy_storage.find({}):
-            legacy_doc = dict(legacy_doc)
-            legacy_uid = int(legacy_doc.get("uid") or 0)
-            if legacy_uid:
-                legacy_doc.pop("_id", None)
-                legacy_doc["uid"] = legacy_uid
-                _STORAGE.update_one({"uid": legacy_uid}, {"$setOnInsert": legacy_doc}, upsert=True)
-    except Exception as exc:
-        print(f"SCAN LEGACY TASK MIGRATION ERROR: {exc}", flush=True)
-    _STORAGE.create_index("uid", unique=True, name="uniq_scan_task_uid")
     now = time.time()
     for doc in _STORAGE.find({"expires_at": {"$gt": now}, "step": {"$nin": ["cleared", "cancelled"]}}):
         uid = int(doc.get("uid") or 0)
-        if uid:
+        if uid and (owners is None or uid in owners):
             doc.pop("_id", None)
             doc.pop("uid", None)
             with _LOCK:
@@ -66,8 +56,14 @@ def _persist(uid, state=None):
             return True
         snapshot["uid"] = int(uid)
         snapshot["expires_at"] = float(snapshot.get("created_at", time.time())) + _TTL
-        _STORAGE.replace_one({"uid": int(uid)}, snapshot, upsert=True)
+        with _LOCK:
+            telegram_limits.check_pending()
+            if state is not None and _STATES.get(uid) is not state:
+                return False
+            _STORAGE.replace_one({"uid": int(uid)}, snapshot, upsert=True)
         return True
+    except telegram_limits.OperationCancelled:
+        raise
     except Exception as exc:
         print(f"SCAN STATE PERSIST ERROR uid={uid}: {exc}", flush=True)
         return False
@@ -93,18 +89,23 @@ def set_source_markup_lookup(callback):
     _SOURCE_MARKUP_LOOKUP = callback
 
 
-def _small_caps(value):
-    table = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ")
-    return str(value).translate(table)
-
-
 def _send(tg, uid, text, rows=None, html_mode=False):
     payload = {"chat_id": int(uid), "text": text}
     if html_mode:
         payload["parse_mode"] = "HTML"
     if rows is not None:
         payload["reply_markup"] = {"inline_keyboard": rows}
-    return tg("sendMessage", payload)
+    state = _state(uid) if rows else None
+    if rows:
+        payload.update(parse_mode="HTML", text=formatting.panel(text, "Replace links", rows=rows))
+        if state and state.get("panel_id"):
+            payload["message_id"] = state["panel_id"]
+            return telegram_limits.call(tg, "editMessageText", payload)
+    result = telegram_limits.call(tg, "sendMessage", payload)
+    if state and result.get("ok") and isinstance(result.get("result"), dict):
+        state["panel_id"] = result["result"]["message_id"]
+        _persist(uid, state)
+    return result
 
 
 def _delete(tg, uid, mid):
@@ -130,6 +131,7 @@ def has_active_state(uid):
 
 
 def _new_state(uid):
+    _stop(uid)
     state = {"step": "collect", "created_at": time.time(), "records": [],
              "usernames": [], "mapping": {}, "reports": [], "bot_messages": []}
     with _LOCK:
@@ -145,6 +147,7 @@ def _expire(uid, created):
     with _LOCK:
         state = _STATES.get(uid)
         if state and state.get("created_at") == created:
+            _stop(uid)
             _STATES.pop(uid, None)
 
 
@@ -356,8 +359,6 @@ def _scan_done(tg, uid, state):
         usernames.update(names)
         first = records[0]
         chat = first.get("source_chat_info") or {}
-        title = chat.get("title") or chat.get("username") or ("Chat " + key)
-        public = (" @" + str(chat.get("username"))) if chat.get("username") else ""
         stats = {"t.me": 0, "tg://resolve": 0, "total": 0}
         for record in records:
             for kind, count in (record.get("link_stats") or {}).items():
@@ -379,7 +380,7 @@ def _scan_done(tg, uid, state):
         row = []
         for index in range(i, min(i + 2, len(state["usernames"]))):
             name = state["usernames"][index]
-            row.append({"text": _small_caps("@" + name), "callback_data": f"scan:user:{index}"})
+            row.append({"text": "@" + name, "_user_button_text": True, "callback_data": f"scan:user:{index}"})
         rows.append(row)
     state["reports"] = report_lines
     _send(tg, uid, "<i>Scan complete. Select a username to set its replacement. Same username uses one shared mapping across all forwarded chats.</i>\n\n" + "\n".join(report_lines), rows, True)
@@ -407,6 +408,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
     if chat.get("type") != "private" or uid not in admin_ids or not is_admin(uid):
         return False
     if command == "/cancel":
+        _stop(uid)
         _delete(tg, uid, mid)
         with _LOCK:
             _STATES.pop(uid, None)
@@ -480,16 +482,43 @@ def _mapping_prompt(tg, uid, state):
             name = state["usernames"][index]
             replacement = state["mapping"].get(name.lower())
             label = "@" + name + (" → @" + replacement if replacement else "")
-            row.append({"text": _small_caps(label), "callback_data": f"scan:user:{index}"})
+            row.append({"text": label, "_user_button_text": True, "callback_data": f"scan:user:{index}"})
         rows.append(row)
     if state["mapping"]:
-        rows.append([{"text": _small_caps("Confirm replacements"), "callback_data": "scan:confirm"}])
-    rows.append([{"text": _small_caps("Revert all changes"), "callback_data": "scan:revert"}])
-    rows.append([{"text": _small_caps("All okay clear now"), "callback_data": "scan:clear"}])
+        rows.append([{"text": button_label("Confirm replacements"), "callback_data": "scan:confirm"}])
+    rows.append([{"text": button_label("Revert all changes"), "callback_data": "scan:revert"}])
+    rows.append([{"text": button_label("All okay clear now"), "callback_data": "scan:clear"}])
     _send(tg, uid, "<i>Tap a username to set or change its replacement. Unmapped usernames will be skipped.</i>\n\nMapped: " + str(len(state["mapping"])) + " / " + str(len(state["usernames"])), rows, True)
 
 
+def _stop(uid):
+    with _LOCK:
+        event = _WORK.get(uid)
+        if event is not None:
+            event.set()
+
+
+def _run_once(tg, uid, state, operation, *args):
+    with _LOCK:
+        if uid in _WORK or _STATES.get(uid) is not state:
+            return
+        event = _WORK[uid] = telegram_limits.current_event() or threading.Event()
+    try:
+        with telegram_limits.cancellable(event):
+            operation(tg, uid, state, *args)
+    except telegram_limits.OperationCancelled:
+        return
+    finally:
+        with _LOCK:
+            _WORK.pop(uid, None)
+
+
 def _apply(tg, uid, state, retry_only=False):
+    _run_once(tg, uid, state, _apply_records, retry_only)
+
+
+def _apply_records(tg, uid, state, retry_only):
+    state.pop("next_retry_at", None)
     mapping = state.get("mapping") or {}
     if not mapping:
         _send(tg, uid, "Set at least one replacement first.")
@@ -498,6 +527,7 @@ def _apply(tg, uid, state, retry_only=False):
     failed = []
     permission_cache = {}
     for record in state["records"]:
+        telegram_limits.check_pending()
         if record.get("edited") or (retry_only and not record.get("failed")):
             continue
         if not record.get("source_chat") or not record.get("source_mid"):
@@ -526,8 +556,6 @@ def _apply(tg, uid, state, retry_only=False):
         else:
             record["failed"] = True
             record["last_error"] = description or "Edit failed"
-            record["retry_after"] = int(((result.get("parameters") or {}).get("retry_after") or 0))
-            record["retry_attempts"] = int(record.get("retry_attempts") or 0)
             failed.append(record)
     state["step"] = "done"
     state["retry_round"] = int(state.get("retry_round") or 0)
@@ -543,7 +571,7 @@ def _failure_line(record):
     return f"{label} | {record.get('source_chat') or 'unknown'}:{record.get('source_mid') or '?'} — {record.get('last_error') or 'Edit failed'}"
 
 
-def _send_report(tg, uid, state, changed_now=0):
+def _send_report(tg, uid, state, changed_now=0, *, schedule=True):
     failed = [r for r in state.get("records", []) if r.get("failed") and not r.get("edited")]
     body = (f"REPLACEMENT REPORT\n\nUpdated this run: {changed_now}\n"
             f"Failed / not editable: {len(failed)}\nAutomatic retries: {min(int(state.get('retry_round') or 0), _RETRY_LIMIT)}/{_RETRY_LIMIT}")
@@ -551,13 +579,16 @@ def _send_report(tg, uid, state, changed_now=0):
         body += "\n\n" + "\n".join("• " + html.escape(_failure_line(r)[:350]) for r in failed[:25])
     rows = []
     if failed and int(state.get("retry_round") or 0) >= _RETRY_LIMIT:
-        rows.append([{"text": _small_caps("Retry Failed"), "callback_data": "scan:retry"}])
-    rows.extend([[{"text": _small_caps("Complete reports"), "callback_data": "scan:report"}],
-                 [{"text": _small_caps("Revert all changes"), "callback_data": "scan:revert"}],
-                 [{"text": _small_caps("All okay clear now"), "callback_data": "scan:clear"}]])
+        rows.append([{"text": button_label("Retry Failed"), "callback_data": "scan:retry"}])
+    rows.extend([[{"text": button_label("Complete reports"), "callback_data": "scan:report"}],
+                 [{"text": button_label("Revert all changes"), "callback_data": "scan:revert"}],
+                 [{"text": button_label("All okay clear now"), "callback_data": "scan:clear"}]])
+    rows.append([{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "scan:mapping"}])
     _send(tg, uid, body, rows)
+    if not schedule:
+        return
     if failed and int(state.get("retry_round") or 0) < _RETRY_LIMIT:
-        wait_seconds = max([_RETRY_DELAY] + [int(r.get("retry_after") or 0) for r in failed])
+        wait_seconds = _RETRY_DELAY
         state["next_retry_at"] = time.time() + wait_seconds
         _persist(uid, state)
         _schedule_retry(uid, int(state.get("retry_round") or 0) + 1, wait_seconds)
@@ -568,9 +599,15 @@ def _send_report(tg, uid, state, changed_now=0):
 
 def _retry_failed(uid, retry_number, marker=None):
     state = _state(uid)
-    if state and marker and marker != (state.get("created_at"), state.get("next_retry_at")):
+    if not state or not state.get("panel_id"):
         return
-    if not state or state.get("step") not in {"done", "applying"}:
+    _run_once(_RETRY_TG, uid, state, _retry_records, retry_number, marker)
+
+
+def _retry_records(tg, uid, state, retry_number, marker):
+    if marker and marker != (state.get("created_at"), state.get("next_retry_at")):
+        return
+    if state.get("step") not in {"done", "applying"}:
         return
     if retry_number > _RETRY_LIMIT or int(state.get("retry_round") or 0) >= _RETRY_LIMIT:
         return
@@ -584,7 +621,9 @@ def _retry_failed(uid, retry_number, marker=None):
             state["step"] = "done"
             _persist(uid, state)
             return
-        _apply(_RETRY_TG, uid, state, retry_only=True)
+        _apply_records(tg, uid, state, retry_only=True)
+    except telegram_limits.OperationCancelled:
+        raise
     except Exception as exc:
         print(f"SCAN AUTO RETRY ERROR uid={uid}: {exc}", flush=True)
         state["step"] = "done"
@@ -601,17 +640,34 @@ def set_retry_transport(tg):
 def handle_callback(cq, tg, is_admin, admin_ids):
     uid = int((cq.get("from") or {}).get("id") or 0)
     data = str(cq.get("data") or "")
-    if not (data.startswith("scan:") or data.startswith("scam:")):
+    if not data.startswith("scan:"):
         return False
     if uid not in admin_ids or not is_admin(uid):
+        return True
+    chat = (cq.get("message") or {}).get("chat") or {}
+    if chat.get("type") != "private" or chat.get("id") != uid:
         return True
     state = _state(uid)
     if not state:
         _send(tg, uid, "This scan has expired. Start again with /replace_links.")
         return True
+    mid = (cq.get("message") or {}).get("message_id")
+    if mid and state.get("panel_id") not in (None, mid):
+        return True
+    if mid:
+        state["panel_id"] = mid
     parts = data.split(":")
     action = parts[1] if len(parts) > 1 else ""
-    if action == "retry":
+    if action in {"clear", "mapping"}:
+        _stop(uid)
+    if action == "results":
+        _send_report(tg, uid, state, schedule=False)
+    elif action == "mapping":
+        state["step"] = "mapping"
+        state.pop("next_retry_at", None)
+        _persist(uid, state)
+        _mapping_prompt(tg, uid, state)
+    elif action == "retry":
         state["retry_round"] = 0
         _persist(uid, state)
         _apply(tg, uid, state, retry_only=True)
@@ -624,34 +680,18 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         state["selected"] = index
         state["step"] = "replace"
         _persist(uid, state)
-        _send(tg, uid, f"<i>Send the new username for @{html.escape(name)}. Send only the username, with or without @.</i>", None, True)
+        _send(tg, uid, f"REPLACE USERNAME\n\nSend the new username for @{html.escape(name)} with or without the leading @.",
+              [[{"text": button_label("Back"), "callback_data": "scan:mapping"}]])
     elif action == "confirm":
         _apply(tg, uid, state)
     elif action == "revert":
-        state["step"] = "mapping"
-        state.pop("next_retry_at", None)
-        _persist(uid, state)
-        restored = 0
-        failed = []
-        for record in state["records"]:
-            if not record.get("edited"):
-                continue
-            method, payload = _original_payload(record["message"], record["source_chat"], record["source_mid"])
-            result = tg(method, payload)
-            if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
-                restored += 1
-                record["edited"] = False
-            else:
-                failed.append(str(record["source_chat"]) + ":" + str(record["source_mid"]) + " — " + str(result.get("description") or "revert failed"))
-        _persist(uid, state)
-        _send(tg, uid, f"REVERT REPORT\n\nRestored: {restored}\nFailed: {len(failed)}" + ("\n\n" + "\n".join(failed[:20]) if failed else ""))
-        _mapping_prompt(tg, uid, state)
+        _run_once(tg, uid, state, _revert)
     elif action == "report":
         report = state.get("last_report") or {}
         lines = ["Chat scan summary:", *(state.get("reports") or []),
                  "", "Updated messages: " + str(report.get("changed", 0)),
                  "Failed messages: " + str(len(report.get("failed") or []))]
-        _send(tg, uid, "\n".join(lines))
+        _send(tg, uid, "SCAN SUMMARY\n\n" + "\n".join(lines), [[{"text": button_label("Back"), "callback_data": "scan:results"}]])
     elif action == "clear":
         with _LOCK:
             _STATES.pop(uid, None)
@@ -659,3 +699,25 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             _STORAGE.delete_one({"uid": int(uid)})
         _send(tg, uid, "All temporary scan data cleared.")
     return True
+
+
+def _revert(tg, uid, state):
+    state["step"] = "mapping"
+    state.pop("next_retry_at", None)
+    _persist(uid, state)
+    restored = 0
+    failed = []
+    for record in state["records"]:
+        telegram_limits.check_pending()
+        if not record.get("edited"):
+            continue
+        method, payload = _original_payload(record["message"], record["source_chat"], record["source_mid"])
+        result = telegram_limits.call(tg, method, payload)
+        if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
+            restored += 1
+            record["edited"] = False
+        else:
+            failed.append(str(record["source_chat"]) + ":" + str(record["source_mid"]) + " — " + str(result.get("description") or "revert failed"))
+    _persist(uid, state)
+    _send(tg, uid, f"REVERT REPORT\n\nRestored: {restored}\nFailed: {len(failed)}" + ("\n\n" + "\n".join(failed[:20]) if failed else ""))
+    _mapping_prompt(tg, uid, state)

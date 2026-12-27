@@ -1703,8 +1703,8 @@ class ChangeTaskQueueTests(unittest.TestCase):
 
 class ChangeFloodWaitTests(unittest.TestCase):
     def test_retry_after_is_not_capped(self):
-        self.assertEqual(change._telegram_retry_delay(
-            {"parameters": {"retry_after": 125}}, 0
+        self.assertEqual(change.telegram_limits.rejected(
+            {"parameters": {"retry_after": 125}}
         ), 125)
 
     def test_429_waits_and_retries_until_telegram_accepts_request(self):

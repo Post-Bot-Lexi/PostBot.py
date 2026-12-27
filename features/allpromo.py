@@ -3,40 +3,18 @@ import copy
 import html
 import re
 import threading
+from ui.formatting import button_label
 
 from core import telegram_limits
-from features import forward as _forward_feature
+from features import destination_picker, forward as _forward_feature
 
 _LOCK = threading.RLock()
 _STATES = {}
 _PENDING = None
-_SMALL_CAPS_MAP = {
-    "a": "ᴀ", "b": "ʙ", "c": "ᴄ", "d": "ᴅ", "e": "ᴇ", "f": "ғ",
-    "g": "ɢ", "h": "ʜ", "i": "ɪ", "j": "ᴊ", "k": "ᴋ", "l": "ʟ",
-    "m": "ᴍ", "n": "ɴ", "o": "ᴏ", "p": "ᴘ", "q": "ǫ", "r": "ʀ",
-    "s": "ꜱ", "t": "ᴛ", "u": "ᴜ", "v": "ᴠ", "w": "ᴡ", "x": "ˣ",
-    "y": "ʏ", "z": "ᴢ",
-}
-_SMALL_CAPS = str.maketrans({
-    **_SMALL_CAPS_MAP,
-    **{letter.upper(): small for letter, small in _SMALL_CAPS_MAP.items()},
-})
-
-
-def _small_caps(value):
-    return re.sub(r"[A-Za-z]+", lambda match: match.group(0).translate(_SMALL_CAPS), str(value or ""))
 
 
 def _is_admin(uid, is_admin, admin_ids):
-    try:
-        if callable(is_admin) and is_admin(int(uid)):
-            return True
-    except Exception:
-        pass
-    try:
-        return int(uid) in {int(value) for value in (admin_ids or set())}
-    except Exception:
-        return False
+    return int(uid) in admin_ids and is_admin(int(uid))
 
 
 def _is_private(msg):
@@ -238,7 +216,7 @@ def _run_delivery(tg, uid, state, source_mid, destinations, source_markup, saved
             return
     else:
         _panel(tg, uid, state, f"Sending one exact copy to each of {total} selected chats.\nDelivered: 0/{total}.", [
-            [{"text": _small_caps("Cancel"), "callback_data": "allpromo:cancel"}]
+            [{"text": button_label("Cancel"), "callback_data": "allpromo:cancel"}]
         ])
         try:
             checkpoint(0)
@@ -284,7 +262,7 @@ def _run_delivery(tg, uid, state, source_mid, destinations, source_markup, saved
         if index % 20 == 0 and index < total:
             _panel(tg, uid, state, "Sending one exact copy to each selected chat.\nProcessed: {}/{}\nDelivered: {}\nFailed: {}.".format(
                 index, total, delivered, len(failed)
-            ), [[{"text": _small_caps("Cancel"), "callback_data": "allpromo:cancel"}]])
+            ), [[{"text": button_label("Cancel"), "callback_data": "allpromo:cancel"}]])
     with _LOCK:
         if _STATES.get(int(uid)) is not state:
             return
@@ -302,7 +280,7 @@ def _run_delivery(tg, uid, state, source_mid, destinations, source_markup, saved
     with _LOCK:
         if _STATES.get(int(uid)) is state:
             state["step"] = "finished"
-    _panel(tg, uid, state, "Review the delivery totals and any failed chats in the report below.", [[{"text": _small_caps("Close"), "callback_data": "allpromo:close"}]])
+    _panel(tg, uid, state, "Review the delivery totals and any failed chats in the report below.", [[{"text": button_label("Back"), "callback_data": "allpromo:targets"}]])
     # Retain the offset through the final panel edit. Never replay a text send
     # whose acknowledgement may have been lost.
     with _LOCK:
@@ -341,6 +319,27 @@ def cleanup_transients(tg, uid, preserve_state=False):
             print("ALLPROMO CLEANUP ERROR uid={} message={}: {}".format(uid, mid, exc), flush=True)
 
 
+def _targets(tg, uid, state):
+    names = state.get("target_names", [])
+    body = "Select channels or groups, forward a post, or send a chat link or comma-separated IDs."
+    if names:
+        body += f"\nSelected chats ({len(names)}): " + ", ".join(names)[-2800:]
+    payload = {"chat_id": uid, "text": body, "_ui_picker": True}
+    mid = state.get("panel_message_id")
+    if mid:
+        payload.update(message_id=mid, reply_markup={"inline_keyboard": []})
+    result = tg("editMessageText" if mid else "sendMessage", payload)
+    if not result.get("ok"):
+        return
+    state["panel_message_id"] = mid or (result.get("result") or {}).get("message_id")
+    if state["panel_message_id"] and state["panel_message_id"] not in state.setdefault("bot_messages", []):
+        state["bot_messages"].append(state["panel_message_id"])
+    if not state.get("destination_keyboard_message_id"):
+        opened = destination_picker.open_keyboard(tg, uid, destination_picker.keyboard(state))
+        if opened.get("ok"):
+            state["destination_keyboard_message_id"] = (opened.get("result") or {}).get("message_id")
+
+
 def handle_callback(cq, tg, is_admin, admin_ids, answer):
     data = str(cq.get("data") or "")
     if not data.startswith("allpromo:"):
@@ -363,15 +362,11 @@ def handle_callback(cq, tg, is_admin, admin_ids, answer):
             _cancel(state)
             answer(cq.get("id"), "Cancellation requested.")
             return True
-        if data == "allpromo:close" and state.get("step") == "finished":
-            ids = list(state.get("bot_messages") or [])
-            _STATES.pop(uid, None)
-            answer(cq.get("id"), "Closed.")
-            for mid in ids:
-                try:
-                    tg("deleteMessage", {"chat_id": uid, "message_id": int(mid)})
-                except Exception:
-                    pass
+        if data in {"allpromo:targets", "allpromo:close"} and state.get("step") == "finished":
+            state["step"] = "chats"
+            answer(cq.get("id"), "Select destinations.")
+            state.update(destinations=[], target_names=[])
+            _targets(tg, uid, state)
             return True
     answer(cq.get("id"), "This action is no longer available.", True)
     return True
@@ -383,7 +378,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
     cid = int(chat.get("id") or 0)
     mid = int(msg.get("message_id") or 0)
     text = str(msg.get("text") or "").strip()
-    command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
+    command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") and not (msg.get("forward_origin") or msg.get("forward_from_chat")) else ""
 
     with _LOCK:
         state = _STATES.get(uid)
@@ -408,13 +403,15 @@ def handle_message(msg, tg, is_admin, admin_ids):
                     tg("deleteMessage", {"chat_id": cid, "message_id": mid})
                 except Exception:
                     pass
-            _prompt(tg, uid, state, "Send all destination chat IDs separated by commas. Positive and negative numeric IDs are accepted. There is no configured chat-count limit.")
+            _targets(tg, uid, state)
             return True
 
         if not state:
             if (command == "/cancel" and not msg.get("superseding_workflow") and _PENDING is not None
                     and _is_private(msg) and _is_admin(uid, is_admin, admin_ids)):
                 _PENDING.delete_one({"_id": uid})
+            return False
+        if not _is_private(msg) or not _is_admin(uid, is_admin, admin_ids):
             return False
         if command == "/cancel":
             _cancel(state)
@@ -456,11 +453,33 @@ def handle_message(msg, tg, is_admin, admin_ids):
             return False
         if state.get("step") == "chats":
             try:
-                destinations = _parse_chat_ids(text)
+                destinations = state.setdefault("destinations", [])
+                if text.lower() not in ("confirm", "ᴄᴏɴғɪʀᴍ") or msg.get("forward_origin"):
+                    messages = [msg]
+                    if "," in text and not (msg.get("forward_origin") or msg.get("forward_from_chat")):
+                        messages = [{"text": str(value)} for value in _parse_chat_ids(text)]
+                    selected = []
+                    for item in messages:
+                        chat_ref = destination_picker.selection(tg, uid, state, item)
+                        if not destination_picker.selected_kind(state, chat_ref.get("request_id")):
+                            raise ValueError("Choose a channel or group using the current picker.")
+                        target = int(chat_ref["chat_id"])
+                        if target >= 0:
+                            raise ValueError("Select a channel or group.")
+                        selected.append((target, chat_ref.get("title") or str(target)))
+                    for target, title in selected:
+                        if target not in destinations:
+                            destinations.append(target)
+                            state.setdefault("target_names", []).append(title)
+                    _targets(tg, uid, state)
+                    return True
+                if not destinations:
+                    raise ValueError("Select at least one channel or group before confirming.")
+                if not destination_picker.dismiss(tg, uid, state):
+                    return True
             except ValueError as exc:
                 _prompt(tg, uid, state, str(exc))
                 return True
-            state["destinations"] = destinations
             state["step"] = "message"
             if mid:
                 try:

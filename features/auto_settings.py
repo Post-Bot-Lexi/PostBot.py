@@ -6,7 +6,6 @@ import io
 import os
 import platform
 import re
-import secrets
 
 from core import telegram_limits
 from features import anime, auto, auto_config as config, change, destination_picker
@@ -88,18 +87,55 @@ def sequence(c):
     )
 
 
+def _save_editor(ui, uid, state):
+    # One owner-scoped snapshot, never the live settings or an executable action map.
+    snapshot = {key: value for key, value in state.items() if key not in {"saved", "updated_at"}}
+    if state["screen"] != "review":
+        snapshot.pop("draft", None)
+    key = {"_id": f"auto_editor:{uid}"}
+    auto._SETTINGS.replace_one(key, {**key, "state": snapshot}, upsert=True)
+    ui._set_session(uid, state)
+
+
+def _restore_editor(ui, uid, mid):
+    row = auto._SETTINGS.find_one({"_id": f"auto_editor:{uid}"}) or {}
+    state = row.get("state") or {}
+    if state.get("mid") != mid:
+        return {}
+    doc = config.load(auto._SETTINGS, editor=True)
+    if state["revision"] != doc["revision"]:
+        ui.send(uid, "Settings changed. Reopen /auto_settings to load the latest revision.")
+        return {}
+    state["saved"] = doc["settings"]
+    state.setdefault("draft", copy.deepcopy(doc["settings"]))
+    ui._remember_panel(uid, uid, mid)
+    ui._set_session(uid, state)
+    return state
+
+
 def _panel(ui, uid, state, screen, title, body, rows):
     """Install a fresh set of valid actions only after Telegram accepted the edit."""
-    nonce = secrets.token_hex(5)
-    actions = {}
+    controls = []
     keyboard = []
     for row in rows:
         buttons = []
         for name, action in row:
-            data = f"as:{nonce}:{len(actions)}"
-            actions[data] = action
+            if action == "group":
+                action = "group:" + state["group"]
+            elif action == "field":
+                action = "field:" + state["key"]
+            elif action == "discard":
+                action = ("field:" + state["key"] if state.get("key") else
+                          "backup" if state.get("review_title", "").startswith("Restore revision") else "root")
+            data = "as:" + action
+            controls.append(action)
             buttons.append(ui.btn(name, data))
         keyboard.append(buttons)
+    if len(body.strip()) < 48:
+        if screen == "field":
+            body += f"\n\nChanges to {label(state['key'])} apply only to newly queued Auto tasks."
+        elif screen == "group":
+            body = f"Choose a setting in {title} to review its current value or change it for future tasks."
     text = ui.ui_format.panel(title + "\n\n" + html.escape(body[:3300], quote=False))
     mid = state.get("mid")
     if mid:
@@ -123,8 +159,8 @@ def _panel(ui, uid, state, screen, title, body, rows):
         ui._dismiss_native_reply_keyboard(uid)
     state.pop("waiting", None)
     state.pop("preview", None)
-    state.update(flow="auto_settings", mid=mid, actions=actions, screen=screen)
-    ui._set_session(uid, state)
+    state.update(flow="auto_settings", mid=mid, controls=controls, screen=screen)
+    _save_editor(ui, uid, state)
 
 
 def _open(ui, uid, mid=None, doc=None):
@@ -134,7 +170,7 @@ def _open(ui, uid, mid=None, doc=None):
         saved=doc["settings"],
         revision=doc["revision"],
         mid=mid,
-        parent=bool(mid),
+        entry="settings" if mid else "command",
         validation_error=doc.get("validation_error"),
         history=[x["revision"] for x in doc["history"]],
     )
@@ -160,8 +196,8 @@ def _show(ui, uid, state, page):
         pairs([(name, "group:" + name) for name in GROUPS])
         rows.append([("View Settings", "view"), ("Import / Export", "backup")])
         add("Reset Defaults", "reset_all")
-        if state["parent"]:
-            add("Back", "parent")
+        if state["entry"] == "settings":
+            add("Back", "settings")
     elif page == "view":
         title = "Current settings"
         sha = os.getenv("RENDER_GIT_COMMIT", "")
@@ -292,7 +328,7 @@ def _review(ui, uid, state, name="Review changes", confirm=False):
     if state.get("picker"):
         ui._dismiss_native_reply_keyboard(uid)
         state.pop("picker", None)
-    state.update(review_title=name, confirm=confirm, back=state["screen"])
+    state.update(review_title=name, confirm=confirm)
     _show(ui, uid, state, "review")
 
 
@@ -363,7 +399,7 @@ def _preview(ui, uid, state):
         )
     for mid in ids:
         ui._track_transient(uid, mid)
-    ui._set_session(uid, state)
+    _save_editor(ui, uid, state)
 
 
 def _prompt(ui, uid, state, mode):
@@ -390,7 +426,7 @@ def _prompt(ui, uid, state, mode):
     response = ui.tg("sendMessage", {"chat_id": uid, "text": hint})
     if response.get("ok"):
         state.update(waiting=mode, prompt_id=response["result"]["message_id"])
-        ui._set_session(uid, state)
+        _save_editor(ui, uid, state)
 
 
 def _export(ui, uid):
@@ -428,7 +464,7 @@ def _import(ui, msg, saved=None):
 def _act(ui, uid, state, action):
     op, _, arg = action.partition(":")
     cfg, k = state["draft"], state.get("key")
-    if op == "parent":
+    if op == "settings":
         ui._clear_session(uid)
         return ui.settings_menu(uid, uid, state["mid"])
     if op == "input":
@@ -445,7 +481,7 @@ def _act(ui, uid, state, action):
         result = ui.picker_prompt(uid, state["mid"], html.escape(label(k).upper() + "\n\n" + hint +
                                   ". You can also forward a post or send a chat link or ID."))
         config.require(result.get("ok"), "Could not open the destination selector.")
-        state.update(actions={}, screen="field")
+        state.update(controls=[], screen="field")
         state.update(waiting="pick", picker=True, index=arg)
         for key in ("destination_request_ids", "request_ids", "request_id", "prompt_id"):
             state.pop(key, None)
@@ -455,16 +491,15 @@ def _act(ui, uid, state, action):
             state["prompt_id"] = result["result"]["message_id"]
         else:
             ui.send(uid, "Could not open the picker. Forward a post or send a chat link or ID.")
-        ui._set_session(uid, state)
+        _save_editor(ui, uid, state)
         return
     if op == "save":
         config.check_resources(ui.tg, cfg, None if state["confirm"] else state["saved"], saved=state["saved"])
         config.save(auto._SETTINGS, uid, state["revision"], cfg)
         _open_with_parent(ui, uid, state)
         return ui.send(uid, "✨ Settings saved.")
-    if op == "discard":
+    if state["screen"] == "review" and op in {"field", "root", "backup"}:
         state["draft"] = copy.deepcopy(state["saved"])
-        return _show(ui, uid, state, "field" if k else state["back"])
     if op in {"reset_all", "restore"}:
         if op == "restore":
             history = config.load(auto._SETTINGS, editor=True)["history"]
@@ -519,7 +554,7 @@ def callback(ui, cq):
     if not _owner(ui, uid, msg.get("chat") or {}):
         return
     mid, data = msg.get("message_id"), cq["data"]
-    if ui._active_panel_for_chat(uid) != (uid, mid):
+    if not mid or ui._active_panel_for_chat(uid) not in (None, (uid, mid)):
         return
     try:
         if data == "as:open":
@@ -527,9 +562,14 @@ def callback(ui, cq):
                 return
             return _open(ui, uid, mid)
         state = copy.deepcopy(ui._session(uid))
-        if state.get("flow") != "auto_settings" or mid != state.get("mid") or data not in state["actions"]:
+        if state.get("flow") != "auto_settings":
+            if state.get("flow"):
+                return
+            state = _restore_editor(ui, uid, mid)
+        action = data.removeprefix("as:")
+        if mid != state.get("mid") or action not in state.get("controls", ()):
             return
-        _act(ui, uid, state, state["actions"][data])
+        _act(ui, uid, state, action)
     except ValueError as exc:
         ui.send(uid, html.escape(str(exc)[:240]))
     except Exception:

@@ -1,6 +1,7 @@
 """One-shot /fake_buttons workflow that edits the original forwarded channel posts."""
 import os
 import threading
+from core import telegram_limits
 import time
 import uuid
 
@@ -53,7 +54,7 @@ def _confirmation(tg, uid, state):
         old_mid = int(state.get("panel_mid") or 0)
         count = len(state["messages"])
         token = state["token"]
-    panel_text = f"FAKE POST\n\n{count} forwarded message(s) ready. Press Done to add the buttons to the original channel posts."
+    panel_text = f"FAKE BUTTONS\n\n{count} forwarded message(s) ready. Press Done to add the buttons to the original channel posts."
     keyboard = {"inline_keyboard": [[
         {"text": "Done", "callback_data": "fake:done:" + token, "style": "success"},
         {"text": "Cancel", "callback_data": "fake:cancel:" + token, "style": "danger"},
@@ -87,6 +88,8 @@ def _cancel_state(tg, uid, state):
     if timer:
         timer.cancel()
     state["cancelled"] = True
+    if state.get("cancel_event"):
+        state["cancel_event"].set()
     _delete(tg, uid, state.get("panel_mid"))
     with _LOCK:
         if _STATES.get(uid) is state:
@@ -121,7 +124,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
             _STATES[uid] = state
         result = tg("sendMessage", {
             "chat_id": cid,
-            "text": "FAKE POST\n\nForward one or more channel posts here. A confirmation appears 1 second after your latest forwarded post.",
+            "text": "FAKE BUTTONS\n\nForward one or more channel posts here. A confirmation appears 1 second after your latest forwarded post.",
         })
         if result.get("ok"):
             state["panel_mid"] = int((result.get("result") or {}).get("message_id") or 0)
@@ -145,7 +148,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
         return True
 
     with _LOCK:
-        if _STATES.get(uid) is not state or state.get("cancelled"):
+        if _STATES.get(uid) is not state or state.get("cancelled") or state.get("processing"):
             return True
         # Keep the original channel locator, not the forwarded copy's DM message_id.
         if source not in state["messages"]:
@@ -198,9 +201,11 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         if _STATES.get(uid) is not state:
             tg("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": "Already processed."})
             return True
+        if state.get("processing"):
+            return True
         source_posts = list(state.get("messages") or [])
-        _STATES.pop(uid, None)
-        state["cancelled"] = True
+        state["processing"] = True
+        event = state["cancel_event"] = telegram_limits.current_event() or threading.Event()
 
     tg("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": "Applying buttons to original posts..."})
     tg("editMessageText", {
@@ -218,7 +223,9 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             "reply_markup": {"inline_keyboard": BUTTONS},
         }
         try:
-            result = tg("editMessageReplyMarkup", payload)
+            result = telegram_limits.call(tg, "editMessageReplyMarkup", payload, cancel_event=event)
+        except telegram_limits.OperationCancelled:
+            return True
         except Exception as exc:
             result = {"ok": False, "description": str(exc)}
         if result.get("ok") or "message is not modified" in str(result.get("description") or "").lower():
@@ -227,6 +234,10 @@ def handle_callback(cq, tg, is_admin, admin_ids):
             reason = str(result.get("description") or "Telegram rejected the edit")[:180]
             failed.append(f"{source['chat_id']}/{source['message_id']}: {reason}")
 
+    with _LOCK:
+        if _STATES.get(uid) is not state or event.is_set():
+            return True
+        _STATES.pop(uid)
     summary = f"Done. Added buttons to {succeeded}/{len(source_posts)} original channel post(s)."
     if failed:
         summary += "\n\nCould not edit these posts (check that the bot is an admin with Edit Messages permission):\n" + "\n".join(failed[:5])

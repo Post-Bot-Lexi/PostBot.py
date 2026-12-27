@@ -54,7 +54,7 @@ Send the following as a normal formatted Telegram message under Caption Format. 
 ◉ Presented By: {ong_branding}
 ```
 
-Send a photo post and a standalone button link to `/ongoing` in either order. The template controls spacing, labels and formatting. A missing required value stops the delivery. Remove the format to copy the original caption. Legacy header text is inactive.
+Send a photo post and a standalone button link to `/ongoing` in either order. The template controls spacing, labels and formatting. Missing values become empty strings. Labels and spacing around them remain unchanged. Remove the format to copy the original caption. Legacy header text is inactive.
 
 ### Queues
 

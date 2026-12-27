@@ -6,7 +6,6 @@ from core import telegram_limits
 from features import change
 
 _ITEMS = None
-_PREFERENCES = None
 RESUMABLE = {"waiting", "ready", "reporting"}
 
 

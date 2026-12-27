@@ -253,7 +253,7 @@ class Installation(ChatHarness):
         with patch.object(bot, "_setting", return_value=None):
             text, entities = bot._nonuser_message_payload()
         self.assertEqual(len(text.splitlines()), 3)
-        self.assertIn("Dᴇᴠᴇʟᴏᴘᴇʀ.", text)
+        self.assertIn("developer.", text)
         self.assertEqual({item["type"] for item in entities}, {"bold", "text_link"})
         self.assertEqual(entities[1]["url"], "https://t.me/lexxiowner")
         self.assertEqual(text[entities[0]["offset"]:], "Lexi")

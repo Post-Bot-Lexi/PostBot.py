@@ -3,6 +3,13 @@ import html
 import re
 
 SMALL = str.maketrans("ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡˣʏᴢ", "abcdefghijklmnopqrstuvwxyz")
+CAPS = str.maketrans({letter: chr(glyph) for glyph, letter in SMALL.items()})
+
+
+def small_caps(value):
+    return re.sub(r"[a-zA-Z]+", lambda m: m[0].lower().translate(CAPS), str(value or ""))
+
+
 TAG = re.compile(r"(</?(?:a|b|strong|i|em|u|ins|s|strike|del|span|code|pre|tg-emoji|tg-spoiler|blockquote)\b[^>]*>)", re.I)
 ENTITY = re.compile(r"(&(?:lt|gt|amp|quot|#\d+|#x[\da-f]+);)", re.I)
 SUCCESS = re.compile(
@@ -11,13 +18,15 @@ SUCCESS = re.compile(
 NEGATIVE = re.compile(r"\b(?:failed|failure|cannot|error|unable|not|couldn['’]t|nothing|never|no|please|will|should|can|must|if|missing|unsuccessful)\b|❌|⚠", re.I)
 
 
-def button_label(label, small_caps):
+def button_label(label, small_caps=small_caps):
     raw = str(label or "").strip()
+    if raw.startswith("@"):
+        return raw
     clean = re.sub(r"^(?:[✚➕+❮‹«←⬅🔙\ufe0f]\s*)+", "", raw)
     key = clean.translate(SMALL).lower()
     if re.match(r"^add\b", key):
         return "✚ " + small_caps(clean)
-    if re.match(r"^(?:go )?back\b", key):
+    if re.match(r"^(?:go\s+)?back\b", key):
         return "❮❮ " + small_caps(clean)
     return small_caps(raw)
 
@@ -26,7 +35,7 @@ def is_back(button):
     if isinstance(button, dict) and any(button.get(key) for key in ("_preserve_button_content", "_user_button_text", "url", "copy_text")):
         return False
     return isinstance(button, dict) and bool(re.match(
-        r"^(?:go )?back\b", re.sub(r"^[^a-z0-9]+", "", str(button.get("text", "")).translate(SMALL).lower())))
+        r"^(?:go\s+)?back\b", re.sub(r"^[^a-z0-9]+", "", str(button.get("text", "")).translate(SMALL).lower())))
 
 
 def _escaped(value):
@@ -51,34 +60,6 @@ def _italic(value):
     return "".join(chunks)
 
 
-def _guidance(heading, rows):
-    """Use the available actions to explain short, data-dependent pages."""
-    buttons = [b for row in rows for b in row if isinstance(b, dict)]
-    labels = [str(b.get("text", "")).translate(SMALL).strip(" ✚❮").lower() for b in buttons
-              if not is_back(b) and not is_cancel(b)]
-    if any(b.get("copy_text") for b in buttons):
-        return "Tap a copy button to save its value to your clipboard."
-    if "start" in labels:
-        return "Review the saved tasks before tapping Start to process the queue."
-    if any("remove" in name for name in labels):
-        return "Select the item you want to remove from this list."
-    if "confirm" in labels:
-        return "Review the details above before confirming this action."
-    if "preview" in labels:
-        return "Open the preview to check the formatting before saving."
-    if any("retry" in name for name in labels):
-        return "Check the details above and retry the failed operation."
-    if any(name.startswith("add") for name in labels):
-        return "Use the Add button to include another item in this list."
-    if any(is_back(b) for b in buttons):
-        return "Tap Back to return to the previous page without making further changes."
-    name = html.unescape(TAG.sub("", heading)).strip().translate(SMALL).lower()
-    return f"Select one of the options below to continue with {name or 'this task'}."
-
-
-_HEADING_CAPS = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ")
-
-
 def panel_heading(value):
     """Style only visible heading letters, preserving links, entities and IDs."""
     first = True
@@ -90,8 +71,8 @@ def panel_heading(value):
         word = match[2].translate(SMALL).lower()
         if first:
             first = False
-            return word[0].upper() + word[1:].translate(_HEADING_CAPS)
-        return word.translate(_HEADING_CAPS)
+            return word[0].upper() + word[1:].translate(CAPS).replace("ꜱ", "s").replace("ˣ", "x")
+        return word.translate(CAPS).replace("ꜱ", "s").replace("ˣ", "x")
 
     return re.sub(r"(<a\b[^>]*>.*?</a>|<code>.*?</code>|<[^>]+>|&(?:\w+|#\d+);|@\w+|https?://\S+)"
                   r"|([a-zᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡˣʏᴢ]+)", convert, value, flags=re.I)
@@ -108,9 +89,6 @@ def panel(value, title=None, *, rows=None):
     heading = "".join(part if i % 2 else _escaped(part)
                       for i, part in enumerate(TAG.split(heading)))
     rest = re.sub(r"(?m)^\s*━{4,}\s*$", "", rest).strip()
-    if rows and len(html.unescape(TAG.sub("", rest)).strip()) < 48:
-        hint = _escaped(_guidance(heading, rows))
-        rest = (rest + "\n\n" + hint).strip()
     return f"<u><b>{heading}</b></u>" + ("\n\n" + _italic(rest) if rest else "")
 
 
@@ -137,8 +115,6 @@ def with_back(rows, parent=None, direct=False):
                 if direct or found:
                     continue
                 found = True
-                if parent and item.get("callback_data") == "root":
-                    item = dict(item, callback_data=parent)
             items.append(item)
         if items:
             clean.append(items)
@@ -155,3 +131,67 @@ def is_notice(value):
 def is_cancel(button):
     label = button.get("text", "") if isinstance(button, dict) else str(button)
     return bool(re.match(r"^[^a-z]*cancel\b", label.translate(SMALL).lower()))
+
+
+def _entity_tags(entity):
+    kind = entity["type"]
+    tag = {"bold": "b", "italic": "i", "underline": "u", "strikethrough": "s",
+           "spoiler": "tg-spoiler", "code": "code", "blockquote": "blockquote"}.get(kind)
+    if tag:
+        return f"<{tag}>", f"</{tag}>"
+    if kind == "expandable_blockquote":
+        return "<blockquote expandable>", "</blockquote>"
+    if kind == "pre":
+        language = html.escape(str(entity.get("language") or ""))
+        if language:
+            return f'<pre><code class="language-{language}">', "</code></pre>"
+        return "<pre>", "</pre>"
+    if kind == "custom_emoji":
+        emoji_id = str(entity.get("custom_emoji_id") or "")
+        if emoji_id.isdecimal():
+            return f'<tg-emoji emoji-id="{emoji_id}">', "</tg-emoji>"
+    if kind in ("text_link", "text_mention"):
+        url = entity.get("url")
+        if kind == "text_mention":
+            user = entity.get("user") or {}
+            uid = user.get("id") if isinstance(user, dict) else getattr(user, "id", None)
+            url = f"tg://user?id={uid}" if uid else None
+        if url:
+            return f'<a href="{html.escape(str(url))}">', "</a>"
+    return None
+
+
+def entity_html(text, entities):
+    """Escape once and reopen crossing spans at valid UTF-16 boundaries."""
+    if not entities:
+        return html.escape(text, quote=False)
+    offsets = {0: 0}
+    units = 0
+    for index, char in enumerate(text, 1):
+        units += 1 + (ord(char) > 0xffff)
+        offsets[units] = index
+    starts, ends = {}, {}
+    for index, entity in enumerate(entities):
+        start = int(entity["offset"])
+        end = start + int(entity["length"])
+        tags = _entity_tags(entity)
+        if not tags or start not in offsets or end not in offsets or end <= start:
+            continue
+        starts.setdefault(start, []).append((-end, index, tags))
+        ends.setdefault(end, set()).add(index)
+    active, out, cursor = [], [], 0
+    for point in sorted(starts.keys() | ends.keys()):
+        pos = offsets[point]
+        out.append(html.escape(text[cursor:pos], quote=False))
+        cursor = pos
+        if point in ends:
+            closing = ends[point]
+            first = next(i for i, span in enumerate(active) if span[1] in closing)
+            tail = active[first:]
+            out.extend(span[2][1] for span in reversed(tail))
+            active[first:] = [span for span in tail if span[1] not in closing]
+            out.extend(span[2][0] for span in active[first:])
+        for span in sorted(starts.get(point, ())):
+            active.append(span)
+            out.append(span[2][0])
+    return "".join(out) + html.escape(text[cursor:], quote=False)
