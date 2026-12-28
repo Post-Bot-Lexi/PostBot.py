@@ -88,7 +88,7 @@ def callback(ui, uid, mid, action, args):
     state = dict(flow="installation", field="directory", mid=mid, index=index, cid=cid, action=action)
     if action == "season":
         from .owner_settings import _panel
-        _panel(ui, uid, mid, "Update season", "Send the season number and a Telegram post link for the season details.",
+        _panel(ui, uid, mid, "Update season", "Forward the original season details post, or send the season number and a Telegram post link.",
                [[ui.btn("Back", f"cfg:view:chats:{index}:{cid}")]])
     else:
         state["picker"] = True
@@ -108,10 +108,23 @@ def receive(ui, uid, state, msg):
         ui._dismiss_native_reply_keyboard(uid)
         return page(ui, uid, mid, index, cid)
     if state["action"] == "season":
-        match = re.fullmatch(r'(\d{1,4})\s+https://t.me/c/(\d+)/(\d+)', text)
-        if not match or not int(match[1]) or int("-100"+match[2]) != cid:
-            return ui.send(uid, "<i>Send a season number and a post link from this chat.</i>")
-        save_season(cid, match[1], cid, int(match[3]))
+        origin = msg.get("forward_origin") or {}
+        if origin or msg.get("forward_from_chat") or msg.get("forward_date"):
+            source = (origin.get("chat") or origin.get("sender_chat") or msg.get("forward_from_chat") or {}).get("id")
+            post = origin.get("message_id") or msg.get("forward_from_message_id")
+            title, number = identity(msg.get("caption") or text)
+            if source and source < 0 and source != cid and post and number:
+                row = store.find_one({"_id": cid})
+                if not row or key(title) != row["key"]:
+                    return ui.send(uid, "<i>The forwarded title does not match the selected chat. Check the post and try again.</i>")
+        else:
+            match = re.fullmatch(r'(\d{1,4})\s+https://t.me/c/(\d+)/(\d+)', text)
+            source, number, post = cid, None, None
+            if match and int("-100"+match[2]) == cid:
+                number, post = int(match[1]), int(match[3])
+        if not source or source >= 0 or not number or not post or post < 1:
+            return ui.send(uid, "<i>Forward a post with one season number and a visible source, or send the season number and a post link from this chat.</i>")
+        save_season(cid, number, source, post)
     else:
         from . import anime
         if state["action"] == "bulk":

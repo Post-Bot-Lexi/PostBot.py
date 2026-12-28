@@ -82,3 +82,32 @@ def test_styled_title_and_ambiguous_seasons():
     with patch.object(chats, "lookup") as lookup:
         assert chats.saved_details(None, 42, post + "\nSeason: 3") is None
         lookup.assert_not_called()
+
+
+def test_details_preview_suppressed_on_edit():
+    import bot
+    row = {"name": "night sky", "link": "https://t.me/DemoBot?start=Example"}
+    with patch.object(chats, "store") as db, patch.object(bot, "tg", return_value={"ok": True}) as tg, patch.object(bot, "_clear_session"):
+        db.find_one.return_value = row
+        chats.page(bot, 42, 21, 0, -100777)
+        payload = next(c.args[1] for c in tg.call_args_list if c.args[0] == "editMessageText")
+        assert payload["link_preview_options"] == {"is_disabled": True}
+        assert row["link"] in payload["text"]
+
+
+def test_season_forward_source_and_manual_fallback():
+    state = {"mid": 21, "index": 0, "cid": -100777, "action": "season"}
+    ui = Mock()
+    origin = {"type": "channel", "chat": {"id": -100555}, "message_id": 321}
+    with patch.object(chats, "store") as db, patch.object(chats, "page"):
+        db.find_one.return_value = {"key": "night sky"}
+        for caption in ("Other Name\nSeason 2", "Night Sky\nSeason 2\nSeason 3", "Night Sky"):
+            chats.receive(ui, 42, state, {"caption": caption, "forward_origin": origin})
+        chats.receive(ui, 42, state, {"caption": "Night Sky\nSeason 2", "forward_origin": {"type": "hidden_user"}})
+        db.update_one.assert_not_called()
+        chats.receive(ui, 42, state, {"caption": "Night Sky Hindi\nSᴇᴀꜱᴏɴ: 02\nEpisodes: 12", "forward_origin": origin, "message_id": 999})
+        selector, update = db.update_one.call_args.args
+        ref = update["$set"]["seasons.2"]
+        assert selector == {"_id": -100777} and ref["chat"] == -100555 and ref["message"] == 321
+        chats.receive(ui, 42, state, {"text": "3 https://t.me/c/777/343"})
+        assert db.update_one.call_args.args[1]["$set"]["seasons.3"]["message"] == 343

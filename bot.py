@@ -1378,7 +1378,7 @@ def edit(chat_id, message_id, text, keyboard=None, uid=None, entities=None):
     if keyboard is not None:
         text = _fontpost_render_ui_text(_ensure_page_separator(text))
     payload = {"chat_id": chat_id, "message_id": message_id, "text": text}
-    if _is_profile_panel(text):
+    if _is_profile_panel(text) or _chat_details_keyboard(keyboard):
         payload["link_preview_options"] = {"is_disabled": True}
         payload["disable_web_page_preview"] = True
     if entities:
@@ -1402,6 +1402,8 @@ def edit(chat_id, message_id, text, keyboard=None, uid=None, entities=None):
             plain = re.sub(r"<[^>]+>", "", plain)
             plain = re.sub(r"[\\U0001F000-\\U0001FAFF\\u2600-\\u27BF\\u2B00-\\u2BFF]", "", plain).strip()
             retry_payload = {"chat_id": chat_id, "message_id": message_id, "text": plain}
+            if "link_preview_options" in payload:
+                retry_payload["link_preview_options"] = payload["link_preview_options"]
             if keyboard is not None:
                 retry_payload["reply_markup"] = kb(keyboard)
             else:
@@ -1431,7 +1433,7 @@ def send(chat_id, text, keyboard=None, **extra):
         text=_ensure_page_separator(text)
         text=_fontpost_render_ui_text(text)
     payload={"chat_id":chat_id,"text":text,**extra}
-    if _is_profile_panel(text):
+    if _is_profile_panel(text) or _chat_details_keyboard(keyboard):
         payload["link_preview_options"] = {"is_disabled": True}
         payload["disable_web_page_preview"] = True
     if "<tg-emoji" in str(text) or re.search(r"<(?:a|b|strong|i|em|u|ins|s|strike|del|code|pre|tg-spoiler|blockquote)\b",str(text)):
@@ -1790,6 +1792,12 @@ def _lookup_source_keyboard(chat_id, message_id):
 
 _START_PANEL = "Manage Bot\n\n<i>Name: {bot_mention}</i>\n\n<i>Choose a feature to build, edit or publish a Telegram post.</i>"
 _PROFILE_PAGES = {"admin_root", "user_root", "settings_root"}
+
+
+def _chat_details_keyboard(keyboard):
+    return isinstance(keyboard, (list, tuple)) and any(
+        isinstance(button, dict) and str(button.get("callback_data", "")).startswith("cfg:season:chats:")
+        for row in keyboard if isinstance(row, (list, tuple)) for button in row)
 
 
 def _is_profile_panel(text):
