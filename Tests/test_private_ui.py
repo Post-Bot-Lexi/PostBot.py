@@ -73,7 +73,7 @@ class OwnerChat(ChatHarness):
         first = self.calls[0][1]
         self.assertEqual(self.calls[0][0], "sendMessage")
         self.assertEqual(self.back(first), [])
-        self.assertEqual(first["text"], "<b><u>Pᴏsᴛ</u></b>\n\n<i>Create a post, edit a saved draft, or preview it before publishing.</i>")
+        self.assertEqual(first["text"], "<b><u>Pᴏꜱᴛ</u></b>\n\n<i>Create a post, edit a saved draft, or preview it before publishing.</i>")
         self.tap(401, "p/post_import")
         self.assertEqual(self.back(self.calls[-1][1]), ["p/post"])
         self.tap(401, "p/post")
@@ -232,7 +232,7 @@ class OwnerChat(ChatHarness):
             self.assertEqual(sent[1]["text"], "<i>Select a option below.👇</i>")
             picker = sent[0]
             self.assertNotIn("reply_markup", picker)
-            self.assertIn("Dᴇsᴛɪɴᴀᴛɪᴏɴ sᴇʟᴇᴄᴛɪᴏɴ", picker["text"])
+            self.assertIn("Dᴇꜱᴛɪɴᴀᴛɪᴏɴ ꜱᴇʟᴇᴄᴛɪᴏɴ", picker["text"])
             self.assertNotIn("_ui_picker", picker)
             self.assertEqual(bot._forward_feature._STATES[self.uid]["progress_message_id"], 401)
 
@@ -268,7 +268,7 @@ class Presentation(unittest.TestCase):
         self.assertEqual(bot.btn("✚ Add Link", "add")["text"], "✚ ᴀᴅᴅ ʟɪɴᴋ")
         self.assertEqual(bot.btn("❮❮ Back", "back")["text"], "❮❮ ʙᴀᴄᴋ")
         self.assertNotIn("✨", formatting.prompt("Not saved."))
-        self.assertEqual(formatting.prompt("<i>Saved.</i>"), "✨ <i>Saved.</i>")
+        self.assertEqual(formatting.prompt("<i>Saved.</i>"), "<i>✨ Saved.</i>")
 
     def test_widgets_private_and_byte_limited(self):
         self.assertIn("html", widget.build_payload(1, "<p>Hi</p>"))
@@ -810,7 +810,7 @@ class UniversalPrivateUI(ChatHarness):
         for label in ("Confirm", "Back", "Add Item", "Preview", "Remove", "Start", "Edit"):
             rows = [[bot.btn(label, "sample")]]
             text = formatting.panel("settings\n\nDraft", rows=rows)
-            self.assertTrue(text.startswith("<b><u>Sᴇᴛᴛɪɴɢs</u></b>\n\n<i>"))
+            self.assertTrue(text.startswith("<b><u>Sᴇᴛᴛɪɴɢꜱ</u></b>\n\n<i>"))
             self.assertEqual(text.split("\n\n", 1)[1], "<i>Draft</i>")
             self.assertEqual(formatting.panel(text, rows=rows), text)
             self.assertNotIn("Could not open settings.", text)

@@ -464,14 +464,10 @@ def _prompt(tg, uid, state, text, reply_markup=None):
 
 
 def _cleanup(tg, uid, state, incoming_mid=None, keep_progress=True):
-    if incoming_mid:
-        _delete(tg, uid, incoming_mid)
     progress_mid = int(state.get("progress_message_id") or 0) if keep_progress else 0
-    for mid in list(state.get("bot_messages") or []):
-        if progress_mid and int(mid or 0) == progress_mid:
-            continue
-        _delete(tg, uid, mid)
-    state["bot_messages"] = [progress_mid] if progress_mid else []
+    ids = [incoming_mid, *(state.get("bot_messages") or [])]
+    failed = telegram_limits.cleanup_private(tg, uid, ids, keep=progress_mid)
+    state["bot_messages"] = failed + ([progress_mid] if progress_mid else [])
     if not keep_progress:
         state.pop("progress_message_id", None)
     state.pop("destination_prompt_message_id", None)
@@ -694,12 +690,13 @@ def _photo_id(tg, uid, cover):
     return _photo_cover(tg, uid, {}, cover)
 
 
-def _bot_admin_check(tg, chat_id, require_post=False):
+def _bot_admin_check(tg, chat_id, require_post=False, bot_id=None):
     """Require the bot to be an administrator before reading/copying chat posts."""
-    me = tg("getMe", {})
-    bot_id = int(((me.get("result") or {}).get("id") or 0))
-    if not me.get("ok") or not bot_id:
-        return False, "Could not verify the bot account with Telegram."
+    if not bot_id:
+        me = tg("getMe", {})
+        bot_id = int(((me.get("result") or {}).get("id") or 0))
+        if not me.get("ok") or not bot_id:
+            return False, "Could not verify the bot account with Telegram."
     member = tg("getChatMember", {"chat_id": int(chat_id), "user_id": bot_id})
     if not member.get("ok"):
         return False, str(member.get("description") or "Bot cannot access this chat.")

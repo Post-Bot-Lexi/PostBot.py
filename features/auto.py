@@ -12,6 +12,7 @@ import secrets
 import threading
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 
@@ -815,15 +816,36 @@ def _validate_configuration(tg, cfg=None):
         raise RuntimeError("The existing /change processing destinations are not configured.")
     if not anime_destinations:
         raise RuntimeError("ANIME_DESTINATION_ID is missing; the existing /anime final destination is not configured.")
-    for destination in change_destinations:
-        allowed, reason = change._bot_admin_check(tg, destination, require_post=True)
-        if not allowed:
-            raise RuntimeError("Existing /change destination {} permission check failed: {}".format(destination, reason))
-    bot_id = None
-    for destination in anime_destinations:
-        valid, error, _chat_data, bot_id = anime._validate_target(tg, destination, bot_id)
+    telegram_limits.check_pending()
+    me = tg("getMe", {})
+    bot_id = int((me.get("result") or {}).get("id") or 0)
+    if not me.get("ok") or not bot_id:
+        raise RuntimeError("Could not verify the bot account with Telegram.")
+    from features import owner_settings
+    delivery = set(map(int, anime_destinations))
+    targets = list(dict.fromkeys(map(int, change_destinations + anime_destinations)))
+
+    def verify(destination):
+        telegram_limits.check_pending()
+        if destination in delivery:
+            valid, error, chat, _ = anime._validate_target(tg, destination, bot_id)
+            label = chat.get("title") or owner_settings._NAMES.get(str(destination)) or destination
+            feature = "anime"
+        else:
+            valid, error = change._bot_admin_check(tg, destination, require_post=True, bot_id=bot_id)
+            label = owner_settings._NAMES.get(str(destination)) or destination
+            feature = "change"
         if not valid:
-            raise RuntimeError("Existing /anime destination {} permission check failed: {}".format(destination, error))
+            raise RuntimeError(f"Existing /{feature} destination {label} permission check failed: {error}")
+
+    if len(targets) == 1:
+        verify(targets[0])
+    else:
+        with ThreadPoolExecutor(max_workers=min(10, len(targets))) as pool:
+            checks = [pool.submit(copy_context().run, verify, target) for target in targets]
+            for future in checks:
+                future.result()
+    telegram_limits.check_pending()
     from features import anime_autolinks
     anime_autolinks._read_settings()
     asyncio.run(anime_autolinks.check_peers(cfg))
@@ -2592,7 +2614,7 @@ def handle_callback(cq, tg, is_admin, admin_ids):
         ids = [j["job_id"] for j in _active_jobs(uid)]
         if not _save_job(job, removal=[token, ids]):
             return True
-        _panel(tg, job, f"AUTO · Remove all {len(ids)} saved tasks?\nPublished posts will stay unchanged.",
+        _panel(tg, job, f"AUTO · Remove all {len(ids)} saved tasks?\nRemoving saved tasks leaves previously published posts unchanged.",
                [[_action("Confirm Remove All", "clear:" + token)], [_action("Back", "back")]])
         return True
     if data == "auto:back":

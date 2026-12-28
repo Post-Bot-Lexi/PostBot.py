@@ -352,7 +352,7 @@ class SettingsUI(ChatHarness):
         self.press("settings")
         self.assertNotIn("flow", self.state())
         self.assertEqual(self.last, 401)
-        self.assertIn("Sᴇᴛᴛɪɴɢs", self.calls[-1][1]["text"])
+        self.assertIn("Sᴇᴛᴛɪɴɢꜱ", self.calls[-1][1]["text"])
 
     def test_draft_save_reset_restore_and_stale_save(self):
         self.open_field("Processing", "scan_workers")

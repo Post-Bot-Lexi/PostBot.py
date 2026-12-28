@@ -1287,18 +1287,14 @@ def _delete(tg, chat_id, mid):
 
 
 def _cleanup_prompt(tg, uid, state, incoming_mid=None):
-    if incoming_mid:
-        _delete(tg, uid, incoming_mid)
     persistent_animeT_panel = (
         int(state.get("animeT_panel_id") or state.get("anime_posts_panel_id") or 0)
         if state.get("animeT_process") or state.get("queue_task_active")
         else 0
     )
-    for mid in list(state.get("prompt_ids") or []):
-        if persistent_animeT_panel and int(mid or 0) == persistent_animeT_panel:
-            continue
-        _delete(tg, uid, mid)
-    state["prompt_ids"] = [persistent_animeT_panel] if persistent_animeT_panel else []
+    ids = [incoming_mid, *(state.get("prompt_ids") or [])]
+    failed = telegram_limits.cleanup_private(tg, uid, ids, keep=persistent_animeT_panel)
+    state["prompt_ids"] = failed + ([persistent_animeT_panel] if persistent_animeT_panel else [])
     if not persistent_animeT_panel:
         state.pop("anime_posts_panel_id", None)
     state.pop("destination_prompt_id", None)

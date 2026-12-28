@@ -659,6 +659,9 @@ class ForwardRangeTests(unittest.TestCase):
 
         def fake_tg(method, payload):
             sent.append((method, payload))
+            if method == "deleteMessages":
+                self.assertEqual(payload["chat_id"], uid)
+                deleted.extend(payload["message_ids"])
             if method == "deleteMessage":
                 deleted.append(payload["message_id"])
             return {"ok": True, "result": {"message_id": 900}}
@@ -681,7 +684,7 @@ class ForwardRangeTests(unittest.TestCase):
             )
             self.assertTrue(handled)
             self.assertNotIn(uid, forward._STATES)
-            self.assertEqual(set(deleted), {901, 902, 903})
+            self.assertCountEqual(deleted, [901, 902, 903])
             self.assertTrue(any(m == "sendMessage" and p.get("text") == "Copy cancelled."
                                 for m, p in sent))
         finally:

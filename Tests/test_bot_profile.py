@@ -62,7 +62,7 @@ class BotProfileTests(unittest.TestCase):
             self.assertTrue(text.endswith("<i>Choose a feature to build, edit or publish a Telegram post.</i>"))
             bot.settings_menu(uid, uid, mid=77)
             settings = calls[-1][1]
-            self.assertEqual(settings["text"], heading.replace("Mᴀɴᴀɢᴇ ʙᴏᴛ", "Sᴇᴛᴛɪɴɢs") +
+            self.assertEqual(settings["text"], heading.replace("Mᴀɴᴀɢᴇ ʙᴏᴛ", "Sᴇᴛᴛɪɴɢꜱ") +
                              "\n\n<i>Select a feature to review its defaults and delivery settings.</i>")
             self.assertTrue(settings["link_preview_options"]["is_disabled"])
             self.assertEqual(bot._page_key(settings["text"]), "BOTSETTINGS")

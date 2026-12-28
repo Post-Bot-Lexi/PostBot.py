@@ -291,31 +291,12 @@ def _delete_user_message(tg, uid, message_id):
 def _cleanup(tg, uid, state, dismiss_keyboard=True, delete_user_inputs=False):
     if dismiss_keyboard and state.get("destination_keyboard_message_id"):
         _dismiss_reply_keyboard(tg, uid, state)
+    ids = list(state.get("bot_messages") or [])
     if delete_user_inputs:
-        for message_id in state.get("user_input_message_ids") or []:
-            _delete_user_message(tg, uid, message_id)
-    ids = set()
-    for value in state.get("bot_messages") or []:
-        try:
-            ids.add(int(value))
-        except (TypeError, ValueError):
-            continue
-    for key in (
-        "destination_prompt_id",
-        "destination_keyboard_message_id",
-        "progress_message_id",
-    ):
-        try:
-            value = int(state.get(key) or 0)
-        except (TypeError, ValueError):
-            value = 0
-        if value:
-            ids.add(value)
-    for message_id in sorted(ids):
-        try:
-            tg("deleteMessage", {"chat_id": int(uid), "message_id": message_id})
-        except Exception as exc:
-            print("ONGOING MESSAGE CLEANUP ERROR uid={} mid={}: {}".format(uid, message_id, exc), flush=True)
+        ids.extend(state.get("user_input_message_ids") or [])
+    ids.extend(state.get(key) for key in (
+        "destination_prompt_id", "destination_keyboard_message_id", "progress_message_id"))
+    telegram_limits.cleanup_private(tg, uid, ids)
     state.clear()
 
 

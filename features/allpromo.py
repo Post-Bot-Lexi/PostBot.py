@@ -313,11 +313,7 @@ def cleanup_transients(tg, uid, preserve_state=False):
         ids = list(state.get("bot_messages") or [])
         if _STATES.get(uid) is state:
             _STATES.pop(uid, None)
-    for mid in dict.fromkeys(int(value) for value in ids if int(value or 0) > 0):
-        try:
-            tg("deleteMessage", {"chat_id": uid, "message_id": mid})
-        except Exception as exc:
-            print("ALLPROMO CLEANUP ERROR uid={} message={}: {}".format(uid, mid, exc), flush=True)
+    telegram_limits.cleanup_private(tg, uid, ids)
 
 
 def _targets(tg, uid, state):

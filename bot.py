@@ -536,13 +536,16 @@ def tg(method, payload=None):
             else:
                 value = ui_format.prompt(value, success=success, html_mode=mode == "html")
             payload.update(text=value, parse_mode="HTML")
+    styled = []
     if isinstance(markup, dict):
         markup = copy.deepcopy(markup)
         if ui and is_page and feature and method in {"sendMessage", "editMessageText", "editMessageReplyMarkup"}:
             direct = fresh or getattr(TG_LOCAL, "opening_feature", False) or (
                 getattr(TG_LOCAL, "direct_page", None) == "ONGOINGSETTINGS" and
                 _page_key(payload.get("text")) == "ONGOINGSETTINGS")
-            markup["inline_keyboard"] = ui_format.with_back(inline, direct=direct and _page_key(payload.get("text")) != "CAPTIONSETTINGS")
+            markup["inline_keyboard"] = ui_format.with_back(markup["inline_keyboard"], direct=direct and _page_key(payload.get("text")) != "CAPTIONSETTINGS")
+        elif ui and is_page:
+            markup["inline_keyboard"] = ui_format.with_back(markup["inline_keyboard"])
         for kind in ("inline_keyboard", "keyboard"):
             for row in markup.get(kind) or []:
                 for idx, item in enumerate(row):
@@ -562,6 +565,8 @@ def tg(method, payload=None):
                                     item["style"] = "primary"
                                 elif kind == "keyboard" and ui_format.is_cancel(item["text"]):
                                     item["style"] = "danger"
+                            if "style" in item:
+                                styled.append(item)
         if ui and is_page and not task and not getattr(TG_LOCAL, "content", False):
             page = getattr(TG_LOCAL, "direct_page", None)
             scope = next((tag for tag, title in DIRECT_ROUTES.items() if page == title), None)
@@ -572,7 +577,6 @@ def tg(method, payload=None):
                         if action and (scope == "s" or not action.startswith("as:")) and len(action.encode()) <= 62:
                             button["callback_data"] = scope + "/" + action
         if ui and is_page:
-            markup["inline_keyboard"] = ui_format.with_back(markup["inline_keyboard"])
             if method in {"sendMessage", "editMessageText"}:
                 payload["link_preview_options"] = {"is_disabled": True}
                 payload.pop("disable_web_page_preview", None)
@@ -583,6 +587,13 @@ def tg(method, payload=None):
         with PRIVATE_TRANSIENT_MESSAGES_LOCK:
             previous = set(PRIVATE_TRANSIENT_MESSAGES.get(cid, []))
     result = _telegram_request(method, payload)
+    # Only a definite style rejection is safe to resend without accents.
+    if styled and result.get("error_code") == 400 and not result.get("ok"):
+        error = str(result.get("description", "")).lower()
+        if "style" in error and any(word in error for word in ("button", "unsupported", "unknown")):
+            for item in styled:
+                item.pop("style", None)
+            result = _telegram_request(method, payload)
     if switching and "message is not modified" in str(result.get("description", "")).lower():
         return {"ok": True, "result": {"message_id": mid}}
     if switching and result.get("ok"):
@@ -635,6 +646,13 @@ def _telegram_request(method, payload):
 
     # The admin input deletion worker owns this exact message ID. Avoid blocking
     # feature handlers on a redundant synchronous delete of the same input.
+    if method == "deleteMessages" and payload.get("chat_id") in ADMIN_IDS:
+        with ADMIN_INPUT_DELETE_LOCK:
+            remaining = [mid for mid in payload["message_ids"]
+                         if (payload["chat_id"], mid) not in ADMIN_INPUT_DELETE_PENDING]
+        if not remaining:
+            return {"ok": True, "result": True}
+        payload = dict(payload, message_ids=remaining)
     if method == "deleteMessage" and not getattr(TG_LOCAL, "admin_input_delete_worker", False):
         try:
             delete_key = (int(payload.get("chat_id") or 0), int(payload.get("message_id") or 0))
@@ -1320,6 +1338,11 @@ def _feature_panel_call(feature, method_name, *args):
             if report_id and (state.get("animeT_process") or state.get("queue_task_active")):
                 if method == "deleteMessage" and payload.get("message_id") == report_id:
                     return {"ok": True, "result": True}
+                if method == "deleteMessages" and report_id in payload.get("message_ids", []):
+                    remaining = [mid for mid in payload["message_ids"] if mid != report_id]
+                    if not remaining:
+                        return {"ok": True, "result": True}
+                    payload = dict(payload, message_ids=remaining)
                 markup = payload.get("reply_markup") or {}
                 if (method == "sendMessage" and not markup.get("keyboard")
                         and not payload.get("_new_task_report") and not getattr(TG_LOCAL, "opening_feature", False)
@@ -1821,7 +1844,7 @@ def _chat_details_keyboard(keyboard):
 
 def _is_profile_panel(text):
     return str(text).startswith(("<b><u>Mᴀɴᴀɢᴇ ʙᴏᴛ</u></b>\n\n<i>Name:",
-                                 "<b><u>Sᴇᴛᴛɪɴɢs</u></b>\n\n<i>Name:"))
+                                 "<b><u>Sᴇᴛᴛɪɴɢꜱ</u></b>\n\n<i>Name:"))
 
 
 PAGE_TEXT_DEFINITIONS = {
@@ -3115,20 +3138,9 @@ def drafts_menu(chat_id,mid,uid):
     drafts=_drafts_load(uid)
     rows=[]
     for d in drafts[:20]:
-        # Use the exact Premium Emoji ID saved from the Post Name. This follows
-        # the same btn(..., emoji_key=...) path used by the other working UI
-        # buttons, rather than relying on the Unicode fallback character.
-        name=str(d.get("name") or "Unnamed Post")
-        ids=d.get("name_premium_emoji_ids") or []
-        if not ids:
-            ids=[_first_custom_emoji_id(d.get("name_entities") or [])]
-        emoji_id=str(ids[0] or "").strip()
-        label=name[:45].strip() or "Unnamed Post"
-        draft_button = btn(label,f"p_open:{str(d.get('id'))}",emoji_key=emoji_id or None)
-        # btn() formats navigation labels as Small Caps; draft names are
-        # saved user content, so restore their exact original Unicode/font.
-        draft_button["text"] = label
-        draft_button["_user_button_text"] = True
+        name = str(d.get("name") or "Unnamed Post")
+        draft_button = {"text": name if name.strip() else "Unnamed Post",
+                        "callback_data": f"p_open:{d['id']}", "_user_button_text": True}
         rows.append([draft_button])
     # Drafts has one canonical parent path, regardless of where it was opened.
     rows.append([btn("New Post","post_new"),btn("Back","post")])
@@ -3400,7 +3412,7 @@ def button_rows_menu(chat_id,mid,d):
     _button_state_sync(d);formats=list(d.get("button_row_formats") or [1])
     rows=[[btn(f"Row {i+1} • {_button_row_label(n)}",f"p_button_format:{d['id']}:{i}",emoji_key="5436275698664759373")] for i,n in enumerate(formats)]
     rows.append([btn("Back",f"p_buttons:{d['id']}",emoji_key="5469735272017043817",style="primary")])
-    return edit(chat_id,mid,"BUTTON ROW\n━━━━━━━━━━━━━━━━━━\n\nSelect a row.",rows)
+    return edit(chat_id,mid,"BUTTON ROW\n━━━━━━━━━━━━━━━━━━\n\nSelect the button row you want to edit in this post.",rows)
 
 def button_format_menu(chat_id,mid,d,ri=0):
     _button_state_sync(d);formats=list(d.get("button_row_formats") or [1])
@@ -4590,7 +4602,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             _builder_preview_refresh(uid,chat_id,d)
             _post_return(uid,chat_id,d,fallback=f"p_open:{pid}")
         else:
-            panel_send(uid,chat_id,"Links were processed, but the final save failed. Please reopen the draft and check it.",[[btn("Back",f"p_open:{pid}")]])
+            panel_send(uid,chat_id,"Save Links\n\nLinks were processed, but the final save failed. Please reopen the draft and check it.",[[btn("Back",f"p_open:{pid}")]])
         return True
 
     if s.get("flow") == "post_import_buttons_links" and step == "link":
@@ -4607,7 +4619,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             if d:
                 _post_return(uid, chat_id, d, fallback="p_buttons:" + pid)
             else:
-                panel_send(uid, chat_id, "The target draft is unavailable. Open the Post Builder and try again.", [[btn("Post Builder", "post")]])
+                panel_send(uid, chat_id, "Draft Unavailable\n\nThe target draft is unavailable. Open the Post Builder and try again.", [[btn("Post Builder", "post")]])
             return True
         if not value:
             send(chat_id, "Send a valid link starting with https://, http://, or tg://. This button is still waiting for its link.")
@@ -4812,14 +4824,14 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
     if step in {"media","media_replace"}:
         choice = s.get("media_choice")
         if (choice=="normal" and msg.get("text")) or (choice=="embed" and not msg.get("text")):
-            panel_send(uid, chat_id, "Upload a file." if choice=="normal" else "Send a direct media URL.",
+            panel_send(uid, chat_id, "Add Media\n\nUpload the media file you want to attach to this post." if choice=="normal" else "Add Media\n\nSend a direct link to the media you want to embed in this post.",
                        [[btn("Back",f"p_media:{pid}")]])
             return True
     if step == "name":
         name_text,name_entities=_prepare_post_name_content(msg,100)
         value = name_text
         if not value:
-            panel_send(uid,chat_id,"Name cannot be empty.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Post Name\n\nEnter a non-empty name to identify this post in your drafts.",[[btn("Back",f"p_open:{pid}",style="primary")]])
             return True
         d["name"] = value
         d["name_entities"] = _valid_entities(value,name_entities)
@@ -4828,7 +4840,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         rich_text=str(msg.get("text") or "").strip()
         rich_format=str(s.get("rich_format") or "")
         if not rich_text or rich_format not in {"html","markdown"}:
-            panel_send(uid,chat_id,"Rich Post content is empty or the format is invalid.",[[btn("Back",f"p_rich_post:{pid}")]])
+            panel_send(uid,chat_id,"Rich Post\n\nRich Post content is empty or the format is invalid.",[[btn("Back",f"p_rich_post:{pid}")]])
             return True
         d["rich_title_format"]=rich_format
         d["rich_title_content"]=rich_text[:20000]
@@ -4850,7 +4862,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             title_text = html_lib.unescape(re.sub(r"</?[A-Za-z][^>]*>", "", title_text))
             title_text = re.sub(r"[ \t]{2,}", " ", title_text).strip()
         if not title_text.strip():
-            panel_send(uid,chat_id,"Title cannot be empty.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Post Title\n\nSend the title you want to display at the top of this post.",[[btn("Back",f"p_open:{pid}",style="primary")]])
             return True
         d["title"] = title_text
         d["title_entities"] = _valid_entities(title_text, title_entities)
@@ -4875,7 +4887,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             d.pop("edit_cover_file_id", None)
             d.pop("cover_file_id", None)
         elif not _embed_block(url) or (d.get("edit_target") or {}).get("has_media"):
-            panel_send(uid,chat_id,"Send a direct HTTP(S) media URL or upload a file. Existing media posts require a file.",[[btn("Back",f"p_open:{pid}")]])
+            panel_send(uid,chat_id,"Add Media\n\nSend a direct HTTP(S) media URL or upload a file. Existing media posts require a file.",[[btn("Back",f"p_open:{pid}")]])
             return True
         else:
             if not d.get("embed_url"):
@@ -4886,7 +4898,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
     elif step == "media":
         d["embed_url"] = ""
         if d.get("rich_title_content") and text.strip().lower() != "none":
-            panel_send(uid,chat_id,"Rich Post text-only mode is active. Replace it with a normal Title before adding separate media.",[[btn("Back",f"p_rich_post:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Add Media\n\nRich Post text-only mode is active. Replace it with a normal Title before adding separate media.",[[btn("Back",f"p_rich_post:{pid}",style="primary")]])
             return True
         if text.strip().lower() == "none":
             d["media_items"] = []
@@ -4894,13 +4906,13 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         else:
             media = extract_media(msg)
             if not media:
-                panel_send(uid,chat_id,"Send a photo, video, GIF/animation, audio, voice or document. Highest available photo size is selected automatically. For original, uncompressed quality, send media as a File/Document.",[[btn("Back",f"p_media:{pid}",style="primary")]])
+                panel_send(uid,chat_id,"Add Media\n\nSend a photo, video, GIF/animation, audio, voice or document. Highest available photo size is selected automatically. For original, uncompressed quality, send media as a File/Document.",[[btn("Back",f"p_media:{pid}",style="primary")]])
                 return True
             d["media_items"] = [media]
             d["media"] = copy.deepcopy(media)
     elif step == "edit_cover":
         if not _edit_video_item(d):
-            panel_send(uid,chat_id,"Select a single video first.",[[btn("Back",f"p_open:{pid}")]])
+            panel_send(uid,chat_id,"Video Cover\n\nSelect a single video before changing its cover image.",[[btn("Back",f"p_open:{pid}")]])
             return True
         cover_file_id=""
         cover_media=extract_media(msg)
@@ -4912,7 +4924,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             if mime_type.startswith("image/") and document.get("file_id"):
                 cover_file_id=str(document.get("file_id"))
         if not cover_file_id:
-            panel_send(uid,chat_id,"Send a cover image as a photo or an image file/document.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Video Cover\n\nSend a cover image as a photo or an image file/document.",[[btn("Back",f"p_open:{pid}",style="primary")]])
             return True
         d["edit_cover_file_id"]=cover_file_id
         d["edit_cover_document"]=not bool(msg.get("photo"))
@@ -4921,13 +4933,13 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         d["embed_url"] = ""
         media = extract_media(msg)
         if not media:
-            panel_send(uid,chat_id,"Send the replacement media.",[[btn("Back",f"p_media:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Replace Media\n\nSend the new media file to replace the selected attachment.",[[btn("Back",f"p_media:{pid}",style="primary")]])
             return True
         items = _media_items_get(d)
         try: idx = int(s.get("media_index"))
         except (TypeError,ValueError): idx = -1
         if idx < 0 or idx >= len(items):
-            panel_send(uid,chat_id,"Media item no longer exists.",[[btn("Back",f"p_media:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Media Unavailable\n\nThis attachment is no longer available. Select another file from the media list.",[[btn("Back",f"p_media:{pid}",style="primary")]])
             return True
         items[idx] = media
         d["media_items"] = items
@@ -4937,16 +4949,16 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         if step=="button_edit" and "|" in text:text=text.split("|",1)[0]
         parsed=parse_button_text(text,input_entities or [])
         if not parsed:
-            panel_send(uid,chat_id,"Button Text cannot be empty.",[[btn("Back",f"p_buttons:{pid}",style="primary")]]);return True
+            panel_send(uid,chat_id,"Button Text\n\nEnter the text you want readers to see on this button.",[[btn("Back",f"p_buttons:{pid}",style="primary")]]);return True
         if step=="button_edit":
             i=_button_index_from_ref(d,str(s.get("row","")),str(s.get("button","")));old=_button_get(d,i) if i is not None else None
-            if old is None:return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
+            if old is None:return panel_send(uid,chat_id,"Button Unavailable\n\nThis button is no longer available. Select another button from the post.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
             parsed["kind"]=old.get("kind") or "callback";parsed["data"]=old.get("data") or ("noop:"+uuid.uuid4().hex[:8])
             if old.get("kind")=="copy":parsed["kind"]="copy";parsed["copy_text"]=str(old.get("copy_text") or "")[:256];parsed.pop("data",None)
             elif old.get("url"):parsed["kind"]="url";parsed["url"]=old["url"]
             if old.get("style") is not None:parsed["style"]=old["style"]
             elif d.get("button_default_style") in {"primary","success","danger"}:parsed["style"]=d["button_default_style"]
-            if not _button_replace(d,i,parsed):return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
+            if not _button_replace(d,i,parsed):return panel_send(uid,chat_id,"Button Unavailable\n\nThis button is no longer available. Select another button from the post.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
         else:
             parsed["kind"]="callback";parsed["data"]="noop:"+uuid.uuid4().hex[:8]
             default_style=str(d.get("button_default_style") or "")
@@ -4958,7 +4970,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         i=_button_index_from_ref(d,str(s.get("row","")),str(s.get("button","")))
         b=_button_get(d,i) if i is not None else None
         if b is None:
-            return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
+            return panel_send(uid,chat_id,"Button Unavailable\n\nThis button is no longer available. Select another button from the post.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
         if raw_value.lower()=="none":
             b.pop("url",None)
             b["kind"]="callback"
@@ -4971,16 +4983,16 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
             b.pop("data",None)
         else:
             ri=s.get("row",""); bi=s.get("button","")
-            return panel_send(uid,chat_id,"Send a valid link (https://, http://, tg://, t.me/, www. or a bare domain), or send None to remove the link.",[[btn("Back",f"p_btn_edit:{pid}:{ri}:{bi}",style="primary")]])
+            return panel_send(uid,chat_id,"Button Link\n\nSend a valid link (https://, http://, tg://, t.me/, www. or a bare domain), or send None to remove the link.",[[btn("Back",f"p_btn_edit:{pid}:{ri}:{bi}",style="primary")]])
     elif step == "button_copy":
         value=text.strip()
         i=_button_index_from_ref(d,str(s.get("row","")),str(s.get("button","")))
         b=_button_get(d,i) if i is not None else None
         if b is None:
-            return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
+            return panel_send(uid,chat_id,"Button Unavailable\n\nThis button is no longer available. Select another button from the post.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
         if not value or len(value)>256:
             ri=s.get("row",""); bi=s.get("button","")
-            return panel_send(uid,chat_id,"Copy Text must be 1-256 characters.",[[btn("Back",f"p_btn_edit:{pid}:{ri}:{bi}",style="primary")]])
+            return panel_send(uid,chat_id,"Copy Text\n\nEnter between 1 and 256 characters for readers to copy.",[[btn("Back",f"p_btn_edit:{pid}:{ri}:{bi}",style="primary")]])
         b["kind"]="copy"
         b["copy_text"]=value[:256]
         b.pop("url",None)
@@ -4990,7 +5002,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         dtype = s.get("target_type")
         if dtype == "user":
             if not re.fullmatch(r"\d{1,20}", value):
-                panel_send(uid,chat_id,"Send a valid numeric Telegram User ID.",[[btn("Back",f"p_dest:{d['id']}",style="primary")]])
+                panel_send(uid,chat_id,"Telegram User\n\nSend the numeric Telegram user ID for this profile button.",[[btn("Back",f"p_dest:{d['id']}",style="primary")]])
                 return True
             d["target"] = value
             d["target_link"] = ""
@@ -5018,7 +5030,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
     if step in {"name", "title", "media", "media_replace", "edit_cover", "button_add", "button_edit", "button_link", "button_copy", "destination"}:
         d["updated_at"]=time.time()
         if not draft_save(d):
-            panel_send(uid,chat_id,"Draft could not be saved.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+            panel_send(uid,chat_id,"Save Draft\n\nThe draft could not be saved. Review your changes and try again.",[[btn("Back",f"p_open:{pid}",style="primary")]])
             return True
         log_activity(uid,"draft_updated",{"draft_id":pid,"step":str(step)})
         _delete_admin_input_async(chat_id, msg.get("message_id"))
@@ -5026,7 +5038,7 @@ def _handle_admin_text_unlocked(uid, chat_id, msg):
         return True
     d["updated_at"] = time.time()
     if not draft_save(d):
-        panel_send(uid,chat_id,"Draft could not be saved.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+        panel_send(uid,chat_id,"Save Draft\n\nThe draft could not be saved. Review your changes and try again.",[[btn("Back",f"p_open:{pid}",style="primary")]])
         return True
     log_activity(uid, "draft_updated", {"draft_id": pid, "step": str(step)})
     _delete_admin_input_async(chat_id, msg.get("message_id"))
@@ -5222,7 +5234,7 @@ def publish(uid,chat_id,d):
     targets=_destination_targets(d)
     if not targets:return destination_menu(chat_id,None,d)
     for item in targets:
-        if not publish_payload(d,item["resolved"],preview=True):return panel_send(uid,chat_id,"Nothing to deliver. Add a Post Title or Media first.",[[btn("Back",f"p_open:{d['id']}")]])
+        if not publish_payload(d,item["resolved"],preview=True):return panel_send(uid,chat_id,"Publish Post\n\nNothing to deliver. Add a Post Title or Media first.",[[btn("Back",f"p_open:{d['id']}")]])
     state=_session(uid)
     state["confirm_pending"]={"kind":"publish","pid":d["id"],"targets":targets,"delivery_action":"new"}
     _set_session(uid,state)
@@ -5231,7 +5243,7 @@ def publish(uid,chat_id,d):
 def _execute_post_action_confirmation(uid,chat_id,d):
     pending=_session(uid).get("confirm_pending") or {}
     if pending.get("kind")!="post_action" or str(pending.get("pid"))!=str(d.get("id")):
-        return panel_send(uid,chat_id,"Confirmation expired.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
+        return panel_send(uid,chat_id,"Confirmation Expired\n\nThis confirmation has expired. Select the action again to continue.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
     action=str(pending.get("action") or "")
     try:
         if action=="media_remove":
@@ -5243,19 +5255,19 @@ def _execute_post_action_confirmation(uid,chat_id,d):
             try: idx=int(pending.get("media_index"))
             except (TypeError,ValueError): idx=-1
             if idx < 0 or idx >= len(items):
-                return panel_send(uid,chat_id,"Media item no longer exists.",[[btn("Back",f"p_media:{d['id']}",style="primary")]])
+                return panel_send(uid,chat_id,"Media Unavailable\n\nThis attachment is no longer available. Select another file from the media list.",[[btn("Back",f"p_media:{d['id']}",style="primary")]])
             items.pop(idx)
             d["media_items"]=items
             d["media"]=copy.deepcopy(items[0]) if items else None
         elif action=="color_set":
             i=_button_index_from_ref(d,str(pending.get("row","")),str(pending.get("button","")));bb=_button_get(d,i) if i is not None else None
-            if bb is None:return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{d['id']}",style="primary")]])
+            if bb is None:return panel_send(uid,chat_id,"Button Unavailable\n\nThis button is no longer available. Select another button from the post.",[[btn("Back",f"p_buttons:{d['id']}",style="primary")]])
             style=str(pending.get("style") or "none");bb.pop("style",None) if style=="none" else bb.__setitem__("style",style);_button_state_sync(d)
         elif action=="row_format_set":
-            if not _button_apply_row_format(d,pending.get("row_index"),pending.get("button_format")):return panel_send(uid,chat_id,"Invalid button row format.",[[btn("Back",f"p_button_format:{d['id']}",style="primary")]])
+            if not _button_apply_row_format(d,pending.get("row_index"),pending.get("button_format")):return panel_send(uid,chat_id,"Button Row\n\nThe selected row has an invalid format. Check the button layout and try again.",[[btn("Back",f"p_button_format:{d['id']}",style="primary")]])
         elif action=="emoji_set":
             i=_button_index_from_ref(d,str(pending.get("row","")),str(pending.get("button","")));bb=_button_get(d,i) if i is not None else None
-            if bb is None:return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{d['id']}",style="primary")]])
+            if bb is None:return panel_send(uid,chat_id,"Button Unavailable\n\nThis button is no longer available. Select another button from the post.",[[btn("Back",f"p_buttons:{d['id']}",style="primary")]])
             eid=str(pending["emoji_id"]).strip()
             bb["custom_emoji_ids"]=[eid]
             bb["custom_emoji_id"]=eid
@@ -5264,7 +5276,7 @@ def _execute_post_action_confirmation(uid,chat_id,d):
             _button_state_sync(d)
         elif action=="emoji_clear":
             i=_button_index_from_ref(d,str(pending.get("row","")),str(pending.get("button","")));bb=_button_get(d,i) if i is not None else None
-            if bb is None:return panel_send(uid,chat_id,"Button no longer exists.",[[btn("Back",f"p_buttons:{d['id']}",style="primary")]])
+            if bb is None:return panel_send(uid,chat_id,"Button Unavailable\n\nThis button is no longer available. Select another button from the post.",[[btn("Back",f"p_buttons:{d['id']}",style="primary")]])
             bb.pop("custom_emoji_id",None)
             bb.pop("custom_emoji_ids",None)
             bb.pop("premium_emoji_fallbacks",None)
@@ -5274,10 +5286,10 @@ def _execute_post_action_confirmation(uid,chat_id,d):
                 bb["text"]=plain
                 bb.pop("rich_text",None)
             _button_state_sync(d)
-        else:return panel_send(uid,chat_id,"Unknown action.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
+        else:return panel_send(uid,chat_id,"Post Action\n\nThis action is unavailable. Reopen the post and select another option.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
         d["updated_at"]=time.time()
         if not draft_save(d):
-            return panel_send(uid,chat_id,"Failed to save the change.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
+            return panel_send(uid,chat_id,"Save Draft\n\nThe change could not be saved. Reopen the draft and retry the edit.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
         log_activity(uid,"draft_action_confirmed",{"draft_id":d["id"],"action":action})
         return_cb=str(pending.get("return_cb") or f"p_open:{d['id']}")
         state=_session(uid); state["return_cb"]=return_cb; _set_session(uid,state)
@@ -5285,7 +5297,7 @@ def _execute_post_action_confirmation(uid,chat_id,d):
         return True
     except Exception as exc:
         print(f"POST ACTION CONFIRM ERROR uid={uid} action={action}: {exc}",flush=True)
-        return panel_send(uid,chat_id,"Failed to complete the action.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
+        return panel_send(uid,chat_id,"Post Action\n\nThe action could not be completed. Check the current draft before trying again.",[[btn("Back",f"p_open:{d['id']}",style="primary")]])
 
 
 
@@ -5492,9 +5504,9 @@ def _execute_publish_confirmation(uid,chat_id,d):
             valid.setdefault(str(resolved), dict(item, resolved=resolved))
     targets = list(valid.values())
     if not 1<=len(targets)<=MAX_DESTINATIONS:
-        _clear_session(uid); return panel_send(uid,chat_id,"Set between 1 and 25 valid destinations before publishing.",[[btn("Back",f"p_dest:{d['id']}")]])
+        _clear_session(uid); return panel_send(uid,chat_id,"Publish Post\n\nSet between 1 and 25 valid destinations before publishing.",[[btn("Back",f"p_dest:{d['id']}")]])
     if not publish_payload(d,str(targets[0].get("resolved") or targets[0].get("id") or ""),preview=True):
-        _clear_session(uid); return panel_send(uid,chat_id,"Nothing to deliver.",[[btn("Back",f"p_open:{d['id']}")]])
+        _clear_session(uid); return panel_send(uid,chat_id,"Publish Post\n\nAdd a title or attach media before publishing this post.",[[btn("Back",f"p_open:{d['id']}")]])
     # A single Publish action represents one post, even when delivered to
     # several destinations. Use the same count value for every destination
     # and advance the saved counter once if at least one delivery succeeds.
@@ -5578,14 +5590,14 @@ def _handle_buttons_mode_toggle(uid,chat_id,message_id,data):
     else:
         return buttons_menu(chat_id,message_id,d)
     if new_mode=="rich" and (_media_items_get(d) or (d.get("edit_target") or {}).get("has_media")):
-        return edit(chat_id,message_id,"Rich Buttons require a text post or embedded media. Remove the attachment or use an embed URL.",[[btn("Back",f"p_buttons:{pid}")]])
+        return edit(chat_id,message_id,"Rich Buttons\n\nRich Buttons require a text post or embedded media. Remove the attachment or use an embed URL.",[[btn("Back",f"p_buttons:{pid}")]])
     d["buttons_mode"]=new_mode;d["updated_at"]=time.time()
     if draft_save(d):
         if parts[0]=="p_btn_pos":
             _rich_settings(chat_id,message_id,d)
             return _builder_preview_refresh(uid,chat_id,d)
         return buttons_menu(chat_id,message_id,d)
-    edit(chat_id,message_id,"Could not change button mode. Please try again.",[[btn("Back",f"p_buttons:{pid}")]])
+    edit(chat_id,message_id,"Rich Buttons\n\nThe button mode could not be changed. Review the post format and try again.",[[btn("Back",f"p_buttons:{pid}")]])
     return None
 
 
@@ -5794,7 +5806,7 @@ def _callback_impl(cq):
         d=draft_load(pid,uid)
         if d:
             if str(d.get("rich_title_format") or "").lower() in {"html","markdown"} and (d.get("rich_title_content") or d.get("rich_title_title_html")):
-                edit(cid,mid,"Rich Post mode is active. Switch to normal Title mode before importing to avoid overwriting Rich content.",[[btn("Back",f"p_open:{pid}")]])
+                edit(cid,mid,"Import Post\n\nRich Post mode is active. Switch to normal Title mode before importing to avoid overwriting Rich content.",[[btn("Back",f"p_open:{pid}")]])
                 return
             _prompt(uid, "post_import", "source", mid=mid, pid=pid)
             edit(cid, mid, "IMPORT INTO THIS POST\n━━━━━━━━━━━━━━━━━━\n\nForward the source post to replace text, media, and supported buttons. Name and destination stay unchanged.", [[btn("Back", f"p_open:{pid}")]])
@@ -5808,10 +5820,10 @@ def _callback_impl(cq):
         # leave before entering a name, the draft still exists and can be resumed.
         d = new_draft(uid)
         if not draft_save(d):
-            edit(cid, mid, "Could not create the Post because draft storage failed. Please try again.", [[btn("Back", "post")]])
+            edit(cid, mid, "Create Post\n\nCould not create the Post because draft storage failed. Please try again.", [[btn("Back", "post")]])
             return
         _prompt(uid, "post_new", "name", mid=mid, pid=d["id"])
-        edit(cid, mid, 'NAME\n\nSet the Post Name.', [[btn("Back", "post")]])
+        edit(cid, mid, 'NAME\n\nSend a name to identify this post in your saved drafts.', [[btn("Back", "post")]])
         return
     if data == "post_drafts":
         drafts_menu(cid, mid, uid); return
@@ -5896,7 +5908,7 @@ def _callback_impl(cq):
         d=draft_load(pid,uid)
         if d and choice in ("normal","embed"):
             if choice=="normal" and d.get("rich_title_content"):
-                return edit(cid,mid,"Use a normal title before attaching a separate file.",[[btn("Back",f"p_media:{pid}")]])
+                return edit(cid,mid,"Add Media\n\nUse a normal title before attaching a separate file.",[[btn("Back",f"p_media:{pid}")]])
             _open_media_prompt(uid,cid,mid,d,choice)
         return
     if data.startswith("p_embed:"):
@@ -5923,13 +5935,13 @@ def _callback_impl(cq):
         if d:
             if _edit_video_item(d):
                 _prompt(uid,"post","edit_cover",mid=mid,pid=pid,return_cb=f"p_open:{pid}")
-                edit(cid,mid,"CHANGE VIDEO COVER\n\nSend a photo or image file. Choose Save Edit to change just the cover without editing the caption." if d.get("edit_target") else "Send the new video cover as a photo or image file.",[[btn("Back",f"p_open:{pid}")]])
+                edit(cid,mid,"CHANGE VIDEO COVER\n\nSend a photo or image file. Choose Save Edit to change just the cover without editing the caption." if d.get("edit_target") else "Video Cover\n\nSend the new video cover as a photo or image file.",[[btn("Back",f"p_open:{pid}")]])
         return
     if data.startswith("p_media_add:"):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid)
         if d:
             _prompt(uid,"post","media",mid=mid,pid=pid,return_cb=f"p_open:{pid}")
-            edit(cid,mid,"ADD MEDIA\n\nSend media one by one; use Back when finished.",[[btn("Back",f"p_media:{pid}")]])
+            edit(cid,mid,"ADD MEDIA\n\nSend each media file separately, then use Back to review the post.",[[btn("Back",f"p_media:{pid}")]])
         return
     if data.startswith("p_media_remove_menu:"):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid)
@@ -5937,7 +5949,7 @@ def _callback_impl(cq):
             items=_media_items_get(d); rows=[]
             for i,item in enumerate(items):
                 rows.append([btn(f"Remove #{i+1} • {str(item.get('type') or 'media').title()}",f"p_media_remove_one:{pid}:{i}")])
-            rows.append([btn("Back",f"p_media:{pid}")]); edit(cid,mid,"REMOVE MEDIA\n\nSelect the media to remove.",rows)
+            rows.append([btn("Back",f"p_media:{pid}")]); edit(cid,mid,"REMOVE MEDIA\n\nSelect the attached media file to remove from this post.",rows)
         return
     if data.startswith("p_media_remove_one:"):
         parts=data.split(":")
@@ -5956,7 +5968,7 @@ def _callback_impl(cq):
             items=_media_items_get(d); rows=[]
             for i,item in enumerate(items):
                 rows.append([btn(f"Replace #{i+1} • {str(item.get('type') or 'media').title()}",f"p_media_replace_one:{pid}:{i}")])
-            rows.append([btn("Back",f"p_media:{pid}")]); edit(cid,mid,"REPLACE MEDIA\n\nSelect the media to replace.",rows)
+            rows.append([btn("Back",f"p_media:{pid}")]); edit(cid,mid,"REPLACE MEDIA\n\nSelect the attached media file you want to replace.",rows)
         return
     if data.startswith("p_media_replace_one:"):
         parts=data.split(":")
@@ -5967,7 +5979,7 @@ def _callback_impl(cq):
             except ValueError:return
             if 0 <= idx < len(_media_items_get(d)):
                 _prompt(uid,"post","media_replace",mid=mid,pid=pid,media_index=idx,return_cb=f"p_open:{pid}")
-                edit(cid,mid,f"REPLACE MEDIA #{idx+1}\n\nSend the replacement media.",[[btn("Back",f"p_media:{pid}")]])
+                edit(cid,mid,f"REPLACE MEDIA #{idx+1}\n\nSend the new media file to replace the selected attachment.",[[btn("Back",f"p_media:{pid}")]])
         return
     if data.startswith("p_media_layout:"):
         pid=data.split(":",1)[1]; d=draft_load(pid,uid)
@@ -5994,7 +6006,7 @@ def _callback_impl(cq):
                 if i>0: nav.append(btn("⬆️",f"p_media_move:{pid}:{i}:up"))
                 if i<len(items)-1: nav.append(btn("⬇️",f"p_media_move:{pid}:{i}:down"))
                 if nav: rows.append([btn(f"#{i+1} {str(item.get('type') or 'media').title()}",f"p_media:{pid}")]+nav)
-            rows.append([btn("Back",f"p_media:{pid}")]); edit(cid,mid,"REORDER MEDIA\n\nChoose an item to move up or down.",rows)
+            rows.append([btn("Back",f"p_media:{pid}")]); edit(cid,mid,"REORDER MEDIA\n\nSelect a media file to move it up or down in the post.",rows)
         return
     if data.startswith("p_media_move:"):
         parts=data.split(":")
@@ -6017,7 +6029,7 @@ def _callback_impl(cq):
         if d:
             items=_button_items_get(d)
             if not items:
-                edit(cid,mid,"No buttons are added to this Post yet.",[[btn("Back",f"p_open:{pid}")]])
+                edit(cid,mid,"Post Buttons\n\nAdd a button to this post before changing its appearance.",[[btn("Back",f"p_open:{pid}")]])
             else:
                 label=str(items[0].get("text") or "Button")[:80]
                 prompt_result=send(cid,f"Set new link for Button 1: {label}\nSend a URL (https://, http://, or tg://).")
@@ -6105,7 +6117,7 @@ def _callback_impl(cq):
             if i is not None:
                 _button_remove(d,i);d["updated_at"]=time.time()
                 if draft_save(d):_post_return(uid,cid,d,fallback=f"p_buttons:{pid}")
-                else:panel_send(uid,cid,"Failed to remove the Button.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
+                else:panel_send(uid,cid,"Remove Button\n\nThe button could not be removed. Check the current layout and try again.",[[btn("Back",f"p_buttons:{pid}",style="primary")]])
         return
     if data.startswith("p_all_color:"):
         pid=data.split(":",1)[1];d=draft_load(pid,uid)
@@ -6119,7 +6131,7 @@ def _callback_impl(cq):
             if style not in {"none","primary","success","danger"}:return
             items=_button_items_get(d)
             if not items:
-                edit(cid,mid,"No buttons are added to this Post yet.",[[btn("Back",f"p_buttons:{pid}")]])
+                edit(cid,mid,"Post Buttons\n\nAdd a button to this post before changing its appearance.",[[btn("Back",f"p_buttons:{pid}")]])
                 return
             for item in items:
                 if style=="none":item.pop("style",None)
@@ -6131,7 +6143,7 @@ def _callback_impl(cq):
                 _builder_preview_refresh(uid,cid,d)
                 _post_return(uid,cid,d,fallback=f"p_buttons:{pid}",return_cb=f"p_buttons:{pid}")
             else:
-                edit(cid,mid,"Could not save button style. Please try again.",[[btn("Back",f"p_buttons:{pid}")]])
+                edit(cid,mid,"Button Style\n\nThe button style could not be saved. Select a style and try again.",[[btn("Back",f"p_buttons:{pid}")]])
         return
     if data.startswith("p_color:"):
         d=draft_load(data.split(":",1)[1],uid)
@@ -6171,7 +6183,7 @@ def _callback_impl(cq):
             if not 0<=index<len(targets):return destination_menu(cid,mid,d)
             targets.pop(index); _destination_sync_legacy(d,targets); d["updated_at"]=time.time()
             if draft_save(d):destination_menu(cid,mid,d)
-            else:edit(cid,mid,"<b><u>SAVE FAILED</u></b>\n\n<i>The destination list was not changed.</i>",[[btn("Back",f"p_dest:{pid}")]])
+            else:edit(cid,mid,"<b><u>SAVE FAILED</u></b>\n\n<i>Your saved destinations are unchanged. Review the list before continuing.</i>",[[btn("Back",f"p_dest:{pid}")]])
         return
     if data.startswith("p_dest_type:"):
         parts=data.split(":",2)
@@ -6350,7 +6362,7 @@ def _callback_impl(cq):
                 _clear_session(uid)
                 post_menu(cid,mid)
             else:
-                panel_send(uid,cid,"Failed to delete the Draft.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+                panel_send(uid,cid,"Delete Draft\n\nThe draft could not be deleted. Reopen the drafts list and try again.",[[btn("Back",f"p_open:{pid}",style="primary")]])
         return
     if data.startswith("p_delete_confirm:"):
         pid=data.split(":",1)[1]
@@ -6360,7 +6372,7 @@ def _callback_impl(cq):
             _clear_session(uid)
             post_menu(cid,mid)
         else:
-            panel_send(uid,cid,"Failed to delete the Draft.",[[btn("Back",f"p_open:{pid}",style="primary")]])
+            panel_send(uid,cid,"Delete Draft\n\nThe draft could not be deleted. Reopen the drafts list and try again.",[[btn("Back",f"p_open:{pid}",style="primary")]])
         return
 
 

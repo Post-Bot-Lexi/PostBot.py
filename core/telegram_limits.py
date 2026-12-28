@@ -93,6 +93,8 @@ def _retry(action, check, cancel_event):
         check_pending()
         if check:
             check()
+        if gate.collection is not None:
+            gate.wait("bot", check)
         result = action()
         if not isinstance(result, dict) or result.get("ok"):
             return result
@@ -100,11 +102,13 @@ def _retry(action, check, cancel_event):
         if delay is None:
             return result
         checkpoint = _checkpoint.get()
-        deadline = gate.clock() + delay
+        deadline = gate.defer("bot", delay) if gate.collection is not None else gate.clock() + delay
         if checkpoint:
             checkpoint(deadline)
         remaining = max(0, deadline - gate.clock()) if checkpoint else delay
-        if cancel_event is None:
+        if gate.collection is not None:
+            gate.wait("bot", check, until=deadline)
+        elif cancel_event is None:
             time.sleep(remaining)
         elif cancel_event.wait(remaining):
             raise OperationCancelled()
@@ -164,7 +168,12 @@ class Deadlines:
             delay = self.remaining(scope)
             if not delay:
                 return
-            await asyncio.sleep(min(delay, 1) if _guard.get() else delay)
+            event = _event.get()
+            if event is not None:
+                if await asyncio.to_thread(self.wait_event, event, min(delay, 1)):
+                    raise OperationCancelled()
+            else:
+                await asyncio.sleep(min(delay, 1) if _guard.get() else delay)
 
 
 gate = Deadlines()
@@ -247,3 +256,34 @@ async def aiogram_request(make_request, bot, method):
             return await make_request(bot, method)
         except TelegramRetryAfter as exc:
             await asyncio.to_thread(gate.defer, scope, max(1, math.ceil(exc.retry_after)))
+
+
+def cleanup_private(tg, uid, ids, keep=0):
+    """Delete only tracked private messages, retaining failed batches for cleanup."""
+    unique = {}
+    for raw in ids:
+        try:
+            mid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if mid > 0 and mid != keep:
+            unique[mid] = None
+    pending = list(unique)
+    if int(uid) <= 0:
+        return pending
+    failed = []
+    for start in range(0, len(pending), 100):
+        batch = pending[start:start + 100]
+        try:
+            if len(batch) == 1:
+                result = call(tg, "deleteMessage", {"chat_id": int(uid), "message_id": batch[0]})
+            else:
+                result = call(tg, "deleteMessages", {"chat_id": int(uid), "message_ids": batch})
+            if not (result or {}).get("ok") and "message to delete not found" not in str(result).lower():
+                failed.extend(batch)
+        except OperationCancelled:
+            raise
+        except Exception:
+            log.exception("Private message cleanup failed")
+            failed.extend(batch)
+    return failed

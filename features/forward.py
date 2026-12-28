@@ -169,14 +169,10 @@ def cleanup_transients(tg, uid, preserve_state=False):
 
 
 def _cleanup(tg, uid, state, incoming_mid=None):
-    if incoming_mid:
-        _delete(tg, uid, incoming_mid)
     progress_mid = int(state.get("progress_message_id") or 0)
-    for message_id in list(state.get("bot_messages") or []):
-        if progress_mid and int(message_id or 0) == progress_mid:
-            continue
-        _delete(tg, uid, message_id)
-    state["bot_messages"] = [progress_mid] if progress_mid else []
+    ids = [incoming_mid, *(state.get("bot_messages") or [])]
+    failed = telegram_limits.cleanup_private(tg, uid, ids, keep=progress_mid)
+    state["bot_messages"] = failed + ([progress_mid] if progress_mid else [])
 
 
 def _dismiss_reply_keyboard(tg, uid):

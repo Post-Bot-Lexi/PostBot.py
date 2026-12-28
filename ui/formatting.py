@@ -6,8 +6,11 @@ SMALL = str.maketrans("ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠ
 CAPS = str.maketrans({letter: chr(glyph) for glyph, letter in SMALL.items()})
 
 
+CAPS.update({ord(chr(k).upper()): v for k, v in CAPS.items()})
+
+
 def small_caps(value):
-    return re.sub(r"[a-zA-Z]+", lambda m: m[0].lower().translate(CAPS), str(value or ""))
+    return str(value or "").translate(CAPS)
 
 
 TAG = re.compile(r"(</?(?:a|b|strong|i|em|u|ins|s|strike|del|span|code|pre|tg-emoji|tg-spoiler|blockquote)\b[^>]*>)", re.I)
@@ -28,7 +31,7 @@ def button_label(label, small_caps=small_caps):
         return "✚ " + small_caps(clean)
     if re.match(r"^(?:go\s+)?back\b", key):
         return "❮❮ " + small_caps(clean)
-    return small_caps(raw)
+    return small_caps(clean if clean and raw.startswith(("✚", "➕", "+ ")) else raw)
 
 
 def is_back(button):
@@ -54,7 +57,7 @@ def _italic(value):
             chunks.append(token)
         else:
             span = _escaped(token)
-            if not literal and span.strip() and span.strip() != "✨":
+            if not literal and span.strip():
                 span = re.sub(r"^(\s*)(.*?)(\s*)$", r"\1<i>\2</i>\3", span, flags=re.S)
             chunks.append(span)
     return "".join(chunks)
@@ -71,8 +74,8 @@ def panel_heading(value):
         word = match[2].translate(SMALL).lower()
         if first:
             first = False
-            return word[0].upper() + word[1:].translate(CAPS).replace("ꜱ", "s").replace("ˣ", "x")
-        return word.translate(CAPS).replace("ꜱ", "s").replace("ˣ", "x")
+            return word[0].upper() + word[1:].translate(CAPS)
+        return word.translate(CAPS)
 
     return re.sub(r"(<a\b[^>]*>.*?</a>|<code>.*?</code>|<[^>]+>|&(?:\w+|#\d+);|@\w+|https?://\S+)"
                   r"|([a-zᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡˣʏᴢ]+)", convert, value, flags=re.I)
@@ -89,6 +92,7 @@ def panel(value, title=None, *, rows=None):
     heading = "".join(part if i % 2 else _escaped(part)
                       for i, part in enumerate(TAG.split(heading)))
     rest = re.sub(r"(?m)^\s*━{4,}\s*$", "", rest).strip()
+    rest = re.sub(r"(?m)^([ \t]*(?:<(?:i|b|u|strong|em)>[ \t]*)*)✨[ \t]*", r"\1", rest)
     return f"<b><u>{heading}</u></b>" + ("\n\n" + _italic(rest) if rest else "")
 
 
@@ -102,7 +106,8 @@ def prompt(value, *, success=None, html_mode=True):
         success = (plain.startswith(("✅", "✔")) or SUCCESS.search(plain)) and not NEGATIVE.search(plain)
     if success and "✨" not in plain:
         value = "✨ " + re.sub(r"^\s*[✅✔]\ufe0f?\s*", "", value)
-    return _italic(value if html_mode else html.escape(value, quote=False))
+    rendered = _italic(value if html_mode else html.escape(value, quote=False))
+    return re.sub(r"^<i>✨</i>\s*<i>", "<i>✨ ", rendered)
 
 
 def with_back(rows, parent=None, direct=False):
