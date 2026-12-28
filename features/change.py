@@ -839,23 +839,68 @@ def _change_message_eligible(message, cover_required=False):
     )
 
 
-def _inspect_change_source_message(tg, source_chat, source_mid, metadata_chat_id):
-    """Fetch full source metadata via a temporary forward, then remove that probe."""
+PROBE_LIMIT = 10
+
+
+def _forward_probe(tg, source_chat, source_mid, owner):
     probe = _telegram_with_retry(tg, "forwardMessage", {
-        "chat_id": int(metadata_chat_id),
-        "from_chat_id": int(source_chat),
-        "message_id": int(source_mid),
+        "chat_id": int(owner), "from_chat_id": int(source_chat),
+        "message_id": int(source_mid), "disable_notification": True,
     })
     if not probe.get("ok"):
         return None, probe
-    message = probe.get("result") or {}
-    probe_mid = int(message.get("message_id") or 0)
-    if probe_mid:
+    return probe.get("result") or {}, None
+
+
+def _inspect_change_source_message(tg, source_chat, source_mid, metadata_chat_id):
+    """One-off lookups outside a range do not start a worker pool."""
+    message, error = _forward_probe(tg, source_chat, source_mid, metadata_chat_id)
+    if message and message.get("message_id"):
         _telegram_with_retry(tg, "deleteMessage", {
-            "chat_id": int(metadata_chat_id),
-            "message_id": probe_mid,
+            "chat_id": int(metadata_chat_id), "message_id": message["message_id"],
         })
-    return message, None
+    return message, error
+
+
+def _probe_batch(tg, owner, executor, ids, inspect, analyse):
+    """Join every in-flight probe, including when a sibling fails or is cancelled."""
+    receipts = [None] * len(ids)
+
+    def run(index, mid):
+        telegram_limits.check_pending()
+        _check_process_cancelled()
+        _, message, error = inspect(mid)
+        if message:
+            receipts[index] = message.get("message_id")
+        return mid, analyse(message, mid) if message and not error else None, error
+
+    futures = [executor.submit(copy_context().run, run, i, mid) for i, mid in enumerate(ids)]
+    try:
+        return [future.result() for future in futures]
+    finally:
+        for future in futures:
+            future.exception()
+        copies = list(dict.fromkeys(int(mid) for mid in receipts if mid))
+        if copies:
+            result = _telegram_with_retry(tg, "deleteMessages", {"chat_id": int(owner), "message_ids": copies})
+            if not result.get("ok"):
+                raise RuntimeError("Could not clean up the verification messages.")
+
+
+def _change_probes(tg, source_chat, first, last, owner, cover_required):
+    def inspect(mid):
+        return mid, *_forward_probe(tg, source_chat, mid, owner)
+
+    def analyse(message, mid):
+        return message if _change_message_eligible(message, cover_required) else {}
+
+    if first > last:
+        return
+    with ThreadPoolExecutor(max_workers=min(PROBE_LIMIT, last-first+1)) as executor:
+        for start in range(first, last+1, PROBE_LIMIT):
+            _check_process_cancelled()
+            ids = range(start, min(last+1, start+PROBE_LIMIT))
+            yield from _probe_batch(tg, owner, executor, ids, inspect, analyse)
 
 
 def _collect_change_range_sources(tg, source_chat, first_id, last_id, metadata_chat_id, cover_required=False):
@@ -863,11 +908,9 @@ def _collect_change_range_sources(tg, source_chat, first_id, last_id, metadata_c
     messages = []
     missing = ignored = 0
     errors = []
-    for source_mid in range(int(first_id), int(last_id) + 1):
+    for source_mid, message, error in _change_probes(
+            tg, source_chat, int(first_id), int(last_id), metadata_chat_id, cover_required):
         _check_process_cancelled()
-        message, error = _inspect_change_source_message(
-            tg, source_chat, source_mid, metadata_chat_id
-        )
         if error is not None:
             description = str(error.get("description") or "Could not inspect source message")
             if _telegram_source_message_missing(error):
@@ -1054,7 +1097,7 @@ def _detected_plan(messages, template):
     return {mid: (message, episode-offset, quality) for mid, (message, episode, quality) in slots.items()}
 
 
-def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption, entities, count_start, token="", cover_id=None, metadata_chat_id=None, start_ordinal=1, source_message_override=None, quality_shift=0, quality_start=0, quality_final=3, progress_callback=None, quality_stage_override=None, round_count=False, resume_after_id=0, completed_before=0, pin_state=None, detected=None):
+def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption, entities, count_start, token="", cover_id=None, metadata_chat_id=None, start_ordinal=1, source_message_override=None, quality_shift=0, quality_start=0, quality_final=3, progress_callback=None, quality_stage_override=None, round_count=False, resume_after_id=0, completed_before=0, pin_state=None, detected=None, probes=None):
     """Copy in ascending message-ID order; stop at the first unavailable or failed item."""
     copied = max(0, int(completed_before or 0))
     skipped = missing = ignored = 0
@@ -1066,6 +1109,8 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
 
     receipt = _ChangeReceipt(metadata_chat_id, pin_state, destination)
     resume_after_id = max(int(first_id) - 1, int(resume_after_id or 0))
+    if detected is None and source_message_override is None and probes is None:
+        pending = _change_probes(tg, source_chat, resume_after_id+1, last_id, metadata_chat_id, bool(cover_id))
     for source_mid in range(resume_after_id + 1, last_id + 1):
         _check_process_cancelled()
         source_message = dict(source_message_override or {}) if source_message_override is not None else {}
@@ -1077,9 +1122,10 @@ def _copy_change_range(tg, source_chat, first_id, last_id, destination, caption,
                 artifact = source_message["_change_format"]
                 caption, entities = artifact["change_caption"], artifact["change_entities"]
         elif source_message_override is None:
-            source_message, probe_error = _inspect_change_source_message(
-                tg, source_chat, source_mid, metadata_chat_id
-            )
+            if probes is None:
+                _, source_message, probe_error = next(pending)
+            else:
+                source_message, probe_error = probes[source_mid]
             if probe_error is not None:
                 description = str(probe_error.get("description") or "Could not inspect source message")
                 if _telegram_source_message_missing(probe_error):
@@ -2572,6 +2618,14 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 # run concurrently for speed. Worker completion cannot reorder
                 # messages inside a destination.
                 results_by_destination = {}
+                # A shared source range needs only one verification pass.
+                probes = None
+                if detected is None and len(destinations) > 1:
+                    cursors = state.get("change_delivery_cursors") or {}
+                    first_pending = min(int(cursors.get(str(int(d)), {}).get("message_id") or first_id-1)
+                                        for d in destinations) + 1
+                    probes = {n: (message, error) for n, message, error in _change_probes(
+                        tg, source_chat, max(first_id, first_pending), source_mid, uid, bool(state.get("cover_id")))}
                 def _run_destination_range(destination):
                     with telegram_limits.operation(check=getattr(tg, "check_worker", None)):
                         return _deliver_range(destination)
@@ -2595,7 +2649,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                         resume_after_id=int(cursor.get("message_id") or first_id - 1),
                         completed_before=int(cursor.get("copied") or 0),
                         pin_state=state,
-                        detected=detected, progress_callback=_make_range_progress(int(destination)),
+                        detected=detected, probes=probes, progress_callback=_make_range_progress(int(destination)),
                     )
                 with ThreadPoolExecutor(max_workers=min(8, len(destinations))) as executor:
                     futures = {executor.submit(_run_destination_range, dest): int(dest) for dest in destinations}

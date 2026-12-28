@@ -835,7 +835,7 @@ def _validate_configuration(tg, cfg=None):
 
 def _inspect_one(tg, uid, source_chat, source_id):
     with telegram_limits.operation(lambda: _check_cancel(uid)):
-        message, error = change._inspect_change_source_message(
+        message, error = change._forward_probe(
             tg, int(source_chat), int(source_id), int(uid)
         )
     return int(source_id), message, error
@@ -864,8 +864,8 @@ def _scan_range(tg, job):
         raise RuntimeError("Could not save the temporary scan checkpoint.")
     _panel(tg, job, "AUTO · SCANNING\nChecking every source message in ascending order…")
     cfg = _settings(job)
-    batch_size = cfg["scan_batch"]
-    with ThreadPoolExecutor(max_workers=min(cfg["scan_workers"], batch_size)) as executor:
+    batch_size = min(change.PROBE_LIMIT, cfg["scan_batch"])
+    with ThreadPoolExecutor(max_workers=batch_size) as executor:
         return _scan_batches(tg, job, executor, cfg, start_id, end_id)
 
 
@@ -906,7 +906,7 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
         job["auto_settings"] = cfg
     keys = _keys(job)
     gap = job.get("scan_gap")
-    batch_size = cfg["scan_batch"]
+    batch_size = min(change.PROBE_LIMIT, cfg["scan_batch"])
 
     def inspect(source_id):
         with telegram_limits.operation(lambda: _check_cancel(uid)):
@@ -915,8 +915,13 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
     for batch_start in range(start_id + job["scan_done"], end_id + 1, batch_size):
         _check_cancel(uid)
         batch = list(range(batch_start, min(end_id + 1, batch_start + batch_size)))
-        results = executor.map(inspect, batch)
-        for source_id, message, error in results:
+        def analyse(message, source_id):
+            if change._change_message_is_video(message):
+                return _analyse_message(message, source_id, job.get("auto_settings"))
+            return None
+
+        results = change._probe_batch(tg, uid, executor, batch, inspect, analyse)
+        for source_id, analysed, error in results:
             _check_cancel(uid)
             if error is not None:
                 if change._telegram_source_message_missing(error):
@@ -932,10 +937,9 @@ def _scan_batches(tg, job, executor, cfg, start_id, end_id):
                     source_id, str(error.get("description") or "Unknown Telegram error")[:140]
                 ))
                 continue
-            if not isinstance(message, dict) or not change._change_message_is_video(message):
+            if analysed is None:
                 ignored += 1
                 continue
-            analysed = _analyse_message(message, source_id, job.get("auto_settings"))
             detected = "sequence" if _unlabelled(analysed) else "labels"
             mode = mode or detected
             if mode != detected:
