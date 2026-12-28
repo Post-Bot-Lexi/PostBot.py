@@ -2478,7 +2478,7 @@ def handle_message(msg, tg, is_admin, admin_ids):
                 markup = {"inline_keyboard": [[
                     {"text": "Start", "callback_data": "change:queue:start"},
                 ]]}
-                _prompt(tg, uid, control_state, "✨ Task {} saved in sequence. Send another caption to add the next task, or tap Start to run the saved queue in order.".format(queue_count + 1), markup)
+                _prompt(tg, uid, control_state, "Task {} saved in sequence. Send another caption to add the next task, or tap Start to run the saved queue in order.".format(queue_count + 1), markup)
                 return True
             token = os.getenv("BOT_TOKEN", "").strip()
             if not token:

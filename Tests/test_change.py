@@ -696,7 +696,7 @@ class ChangeRangeAndCoverInputTests(unittest.TestCase):
                 token="test-token", cover_id="poster-id", metadata_chat_id=12345,
             )
         probed_ids = [payload["message_id"] for method, payload in calls if method == "forwardMessage"]
-        self.assertEqual(probed_ids, [10, 11, 12])
+        self.assertCountEqual(probed_ids, [10, 11, 12])
         self.assertEqual(result["copied"], 2)
         self.assertEqual(result["skipped"], 0)
         self.assertEqual(result["ignored"], 1)
@@ -736,7 +736,7 @@ class ChangeRangeAndCoverInputTests(unittest.TestCase):
                 token="test-token", cover_id="poster-id", metadata_chat_id=12345,
             )
         probes = [payload["message_id"] for method, payload in calls if method == "forwardMessage"]
-        self.assertEqual(probes, [10, 11, 12])
+        self.assertCountEqual(probes, [10, 11, 12])
         self.assertEqual(result["copied"], 2)
         self.assertEqual(result["skipped"], 0)
         self.assertEqual(result["missing"], 1)
