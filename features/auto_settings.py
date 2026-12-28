@@ -378,7 +378,7 @@ def _preview(ui, uid, state):
             rows = (cfg[key] or {}).get("buttons", [])
             if key == "poster_caption":
                 dummy = {q["key"]: "https://example.org/" + q["key"] for q in cfg["qualities"]}
-                rows = config.button_rows(cfg, auto._caption_fake_buttons(), dummy) + rows
+                rows = config.button_rows(cfg, auto._caption_quality_buttons(), dummy) + rows
                 if cfg["poster_photo"]:
                     method = "sendPhoto"
                     payload = dict(

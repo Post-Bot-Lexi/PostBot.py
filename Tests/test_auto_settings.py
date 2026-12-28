@@ -218,7 +218,7 @@ class SettingsStore(TestCase):
         self.assertEqual(auto._quality("Quality: 4K [UHD]", self.base), "2160")
         self.assertIsNone(auto._quality("Quality: 2160p and 720p", self.base))
         names = {key: "https://example.org/" + key for key in cfg.keys(self.base)}
-        rows = cfg.button_rows(self.base, auto._caption_fake_buttons(), names)
+        rows = cfg.button_rows(self.base, auto._caption_quality_buttons(), names)
         self.assertEqual([len(r) for r in rows], [2, 1])
         self.assertEqual([b["url"] for row in rows for b in row], list(names.values()))
         q["aliases"].append("720p")

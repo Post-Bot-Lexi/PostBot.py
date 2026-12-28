@@ -10,7 +10,7 @@ from telethon.errors import FloodWaitError
 import bot
 from core import mongo_storage as storage, telegram_limits as limits
 from core.mtproto_limits import CoordinatedClient
-from features import (allpromo, anime, change, destination_picker, fake,
+from features import (allpromo, anime, change, destination_picker,
                       ongoing, owner_settings, replace_media, scan)
 from ui import formatting
 
@@ -119,7 +119,7 @@ def test_restart_ongoing_reuses_panel_and_title():
 
 
 @pytest.mark.parametrize("feature,operation", [
-    ("fake", "editMessageReplyMarkup"), ("replace", "editMessageMedia"),
+    ("replace", "editMessageMedia"),
     ("ongoing", "copyMessage"), ("scan", "editMessageText"), ("revert", "editMessageText"),
 ])
 @pytest.mark.parametrize("cancel", [True, False])
@@ -139,11 +139,7 @@ def test_flood_resume_or_cancel(feature, operation, cancel, monkeypatch):
         return event.is_set()
     monkeypatch.setattr(event, "wait", wait)
     with limits.cancellable(event):
-        if feature == "fake":
-            state = {"token": "n", "messages": [{"chat_id": -10012345, "message_id": 2}]}
-            monkeypatch.setattr(fake, "_STATES", {UID: state})
-            fake.handle_callback(callback("fake:done:n"), tg, bool, {UID})
-        elif feature == "replace":
+        if feature == "replace":
             ui = Mock(tg=tg, _edit_source_permission=lambda _: (True, ""), _lookup_source_keyboard=lambda *_: None)
             batch = replace_media.Batch(panel=42, posts={(-10012345, 2): {
                 "chat_id": -10012345, "message_id": 2, "media": {"type": "photo", "media": "fileId"}, "reply_markup": None}})

@@ -185,9 +185,22 @@ class OwnerChat(ChatHarness):
         self.assertEqual(self.calls[-1][0], "editMessageCaption")
         self.assertEqual(self.calls[-1][1]["message_id"], 402)
         with patch.object(bot, "draft_load", return_value=draft):
+            self.tap(401, "p_title_menu:a")
+            self.tap(401, "p_title_format:a")
             self.tap(401, "p_buttons:a")
+        self.assertFalse(any(402 in data.get("message_ids", []) or data.get("message_id")==402
+                             for method, data in self.calls if method.startswith("delete")))
         self.assertEqual(bot._builder_preview_record(self.uid, "a")["message_id"], 402)
         self.assertEqual(self.last, 402)
+
+    def test_navigation_colors_and_duplicate_controls(self):
+        cancel = bot.btn("Cancel", "stop")
+        back = bot.btn("Back", "settings")
+        self.assertEqual(formatting.with_back([[cancel, back]]), [[back]])
+        self.assertEqual(back["style"], "primary")
+        self.assertEqual(formatting.with_back([[cancel]])[0][0]["style"], "danger")
+        external = {"text":"Cancel", "url":"https://example.com"}
+        self.assertEqual(formatting.with_back([[back, external]])[0][1], external)
 
     def test_forward_and_copy_keep_original_button_labels(self):
         keyboard = {"inline_keyboard": [[{"text": "Add Me", "url": "https://example.com"}]]}

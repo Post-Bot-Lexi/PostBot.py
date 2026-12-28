@@ -33,7 +33,6 @@ The bot token identifies a bot. An authorized Telegram account is also required 
 | `/change_settings` | Choose up to three processing chats in order. |
 | `/anime_settings` | Final delivery chats, shared File Bots and output channel. An existing `ANIME_DESTINATION_ID` is used until changed. |
 | `/caption_settings` | Destination, audio, attribution and shared quality button URL. |
-| `/fake_buttons_settings` | Forward one post with the desired inline URL or copy buttons. |
 | `/auto_settings` | Complete any missing defaults, then review destinations, File Bots, qualities, templates, extras and delivery order. Initial processing order reverses the Change destinations. Saved Auto revisions remain independent. |
 | `/ong_settings` | Destinations, one inline button and an optional caption format. |
 

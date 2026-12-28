@@ -282,11 +282,11 @@ class SettingsMenuTests(unittest.TestCase):
         self.assertIn("cfg:open:post", callbacks)
         self.assertCountEqual(callbacks, [
             "cfg:open:post", "as:open", "cfg:open:anime", "cfg:open:change",
-            "cfg:open:ongoing", "cfg:open:caption", "cfg:open:fake",
+            "cfg:open:ongoing", "cfg:open:caption",
             "cfg:open:mtproto", "cfg:open:files", "cfg:open:chats", "root",
         ])
         self.assertNotIn("cfg:open:extract", callbacks)
-        self.assertIn("cfg:open:fake", callbacks)
+        self.assertNotIn("cfg:open:fake", callbacks)
         self.assertNotIn("settings_feature:empty", callbacks)
         self.assertNotIn("settings_feature:replace", callbacks)
         self.assertNotIn("post_drafts", callbacks)
@@ -700,7 +700,7 @@ class PersistentPanelTests(unittest.TestCase):
             commands,
             [
                 "start", "post", "edit", "auto", "anime", "change", "ongoing",
-                "copy_messages", "caption", "fake_buttons", "replace_media",
+                "copy_messages", "caption", "replace_media",
                 "allpromo", "font_changer", "details", "done", "cancel",
             ],
         )
@@ -1087,7 +1087,6 @@ class DoneWorkflowRoutingTests(unittest.TestCase):
             patch.object(bot, "_scan_feature", feature),
             patch.object(bot, "_ongoing_feature", None),
             patch.object(bot, "_allpromo_feature", None),
-            patch.object(bot, "_fake_feature", None),
             patch.object(bot, "_forward_feature", None),
             patch.object(bot, "_anime_feature", None),
             patch.object(bot, "_change_feature", None),

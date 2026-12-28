@@ -100,7 +100,7 @@ def _collect(ui, uid, state):
         note = ("Forward videos to change their covers, photos to replace them, or text posts to add the photo."
                 if state.media.get("type") == "photo" else "Forward the original posts.")
         return ui.edit(uid, active[1], f"REPLACE MEDIA\n\n{note} Forward directly from channels with the channel tag visible.",
-                [[ui.btn("Back", "rm:back"), ui.btn("Cancel", "rm:cancel", style="danger")]], uid=uid)
+                [[ui.btn("Back", "rm:back")]], uid=uid)
 
 
 def _schedule(ui, uid, state):
@@ -119,7 +119,7 @@ def _schedule(ui, uid, state):
             state.timer = None
             channels = len({cid for cid, _ in state.posts})
             rows = [[ui.btn("Replace", "rm:apply:" + revision, style="success")],
-                    [ui.btn("Back", "rm:back"), ui.btn("Cancel", "rm:cancel", style="danger")]]
+                    [ui.btn("Back", "rm:back")]]
             count = len(state.posts)
             posts = "post" if count == 1 else "posts"
             chats = "channel" if channels == 1 else "channels"

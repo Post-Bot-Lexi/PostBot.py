@@ -110,6 +110,14 @@ class Installation(ChatHarness):
         self.tap(panel, "ongoing:template:remove")
         self.assertNotIn("template", ongoing._load_settings(self.uid))
 
+    def test_caption_setup_keeps_back_without_url_preview(self):
+        setup.apply(bot, dict(caption_chat=0, button_url="https://example.com"))
+        self.message(1, text="/caption")
+        panel = next(data for method, data in self.calls if method=="sendMessage")
+        self.assertIn("https://example.com", panel["text"])
+        self.assertTrue(panel["link_preview_options"]["is_disabled"])
+        self.assertEqual(panel["reply_markup"]["inline_keyboard"][-1], [bot.btn("Back","settings")])
+
     def test_first_change_does_not_create_empty_task(self):
         with patch.object(change, "_FIXED_DESTINATIONS", ()):
             self.message(1, text="/change")
@@ -179,14 +187,6 @@ class Installation(ChatHarness):
         self.assertEqual(db["auto_settings"].find_one({"_id":"auto"})["marker"], "old")
         self.assertEqual(db["settings"].find_one({"_id":"ongoing:shared"})["marker"], "old")
 
-    def test_button_layout_survives_caption_url_changes(self):
-        message = {"reply_markup":{"inline_keyboard":[[{"text":"One","url":"https://example.org"}],
-            [{"text":"Copy","copy_text":{"text":"Exact"}}]]}}
-        setup.save(bot, "fake_rows", setup.keyboard_from_post(bot, message))
-        setup.save(bot, "button_url", "https://example.com")
-        rows = setup.current(bot)["fake_rows"]
-        self.assertEqual(rows[0][0]["url"], "https://example.org")
-        self.assertEqual(rows[1][0]["copy_text"]["text"], "Exact")
 
     def test_reconnect_only_from_current_task_panel(self):
         state = dict(animeT_process=True, animeT_process_message_id=414, queue_control_panel_id=410,

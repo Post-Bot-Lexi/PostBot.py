@@ -71,7 +71,7 @@ class _AutoUncertainDelivery(Exception):
 
 
 def set_caption_engine(
-    parse_input, build_formats, html_escape, fake_buttons=None,
+    parse_input, build_formats, html_escape, quality_buttons=None,
     season_builder=None, episode_builder=None,
 ):
     """Inject the exact /caption builders and button layout from bot.py."""
@@ -80,7 +80,7 @@ def set_caption_engine(
     _CAPTION_PARSE = parse_input if callable(parse_input) else None
     _CAPTION_BUILD = build_formats if callable(build_formats) else None
     _CAPTION_ESCAPE = html_escape if callable(html_escape) else None
-    _CAPTION_BUTTONS = copy.deepcopy(fake_buttons) if isinstance(fake_buttons, dict) else None
+    _CAPTION_BUTTONS = copy.deepcopy(quality_buttons) if isinstance(quality_buttons, dict) else None
     _CAPTION_SEASON_BUILDER = season_builder if callable(season_builder) else None
     _CAPTION_EPISODE_BUILDER = episode_builder if callable(episode_builder) else None
 
@@ -642,7 +642,7 @@ def _shared_html(parsed, cfg):
     return {"video_caption": formats[1], "poster_caption": formats[2],
             "episode_heading": _CAPTION_EPISODE_BUILDER("{0count}"),
             "season_heading": _CAPTION_SEASON_BUILDER(parsed),
-            "buttons": _caption_fake_buttons()}
+            "buttons": _caption_quality_buttons()}
 
 
 def _caption_artifacts(job, quality=None):
@@ -1581,7 +1581,7 @@ def _run_delivery(tg, job):
 
     season_items = extras("season_sticker", "sticker_one")
     episode_items = extras("episode_sticker", "sticker_two")
-    button_template = (job.get("shared_html") or {}).get("buttons") or _caption_fake_buttons()
+    button_template = (job.get("shared_html") or {}).get("buttons") or _caption_quality_buttons()
     if not button_template:
         raise RuntimeError("The current /caption quality-button template was not injected.")
     job["step"] = "delivery"
@@ -1668,7 +1668,7 @@ def _run_delivery(tg, job):
     return True
 
 
-def _caption_fake_buttons():
+def _caption_quality_buttons():
     return copy.deepcopy(_CAPTION_BUTTONS) if isinstance(_CAPTION_BUTTONS, dict) else None
 
 

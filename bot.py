@@ -542,7 +542,7 @@ def tg(method, payload=None):
             direct = fresh or getattr(TG_LOCAL, "opening_feature", False) or (
                 getattr(TG_LOCAL, "direct_page", None) == "ONGOINGSETTINGS" and
                 _page_key(payload.get("text")) == "ONGOINGSETTINGS")
-            markup["inline_keyboard"] = ui_format.with_back(inline, direct=direct)
+            markup["inline_keyboard"] = ui_format.with_back(inline, direct=direct and _page_key(payload.get("text")) != "CAPTIONSETTINGS")
         for kind in ("inline_keyboard", "keyboard"):
             for row in markup.get(kind) or []:
                 for idx, item in enumerate(row):
@@ -558,6 +558,10 @@ def tg(method, payload=None):
                                 item["text"] = destination_picker.LABELS[request["chat_is_channel"]]
                             else:
                                 item["text"] = ui_format.button_label(item["text"], ui_format.small_caps)
+                                if kind == "keyboard" and ui_format.is_back(item):
+                                    item["style"] = "primary"
+                                elif kind == "keyboard" and ui_format.is_cancel(item["text"]):
+                                    item["style"] = "danger"
         if ui and is_page and not task and not getattr(TG_LOCAL, "content", False):
             page = getattr(TG_LOCAL, "direct_page", None)
             scope = next((tag for tag, title in DIRECT_ROUTES.items() if page == title), None)
@@ -567,6 +571,11 @@ def tg(method, payload=None):
                         action = button.get("callback_data", "")
                         if action and (scope == "s" or not action.startswith("as:")) and len(action.encode()) <= 62:
                             button["callback_data"] = scope + "/" + action
+        if ui and is_page:
+            markup["inline_keyboard"] = ui_format.with_back(markup["inline_keyboard"])
+            if method in {"sendMessage", "editMessageText"}:
+                payload["link_preview_options"] = {"is_disabled": True}
+                payload.pop("disable_web_page_preview", None)
         payload["reply_markup"] = markup
     # Only a successful page transition retires the previous page's messages.
     switching = ui and not task and method == "editMessageText" and is_page and mid == panel_id
@@ -1216,7 +1225,7 @@ def command_panel_send(uid, chat_id, text, keyboard=None, *, direct=True):
         TG_LOCAL.pending_command = None
         return edit(chat_id, menu_mid, text, keyboard, uid=uid)
     if direct and keyboard:
-        keyboard = ui_format.with_back(keyboard, direct=True)
+        keyboard = ui_format.with_back(keyboard, direct=_page_key(text) != "CAPTIONSETTINGS")
     pending = getattr(TG_LOCAL, "pending_command", None)
     old_ids = _command_panel_ids_load(chat_id)
     active = _active_panel_for_chat(chat_id)
@@ -1383,7 +1392,7 @@ def edit(chat_id, message_id, text, keyboard=None, uid=None, entities=None):
             fallback = next((b["callback_data"] for row in keyboard for b in row
                              if "cancel" in str(b.get("text") or "").translate(ui_format.SMALL).lower()
                              and b.get("callback_data", "").startswith(("p_open:", "post", "p_buttons:"))), fallback)
-        keyboard = ui_format.with_back(keyboard, fallback, direct)
+        keyboard = ui_format.with_back(keyboard, fallback, direct and key != "CAPTIONSETTINGS")
         text = _ensure_page_separator(text)
     if keyboard is not None:
         text = _fontpost_render_ui_text(_ensure_page_separator(text))
@@ -1528,7 +1537,7 @@ def _caption_build_episode_message(count_token="{0count}"):
     return "<b><i>Episode " + str(count_token) + "</i></b>"
 
 
-_CAPTION_FAKE_BUTTONS = {
+_CAPTION_QUALITY_BUTTONS = {
     "inline_keyboard": [
         [
             {"text": "480p [SD]", "url": os.getenv("QUALITY_BUTTON_URL", ""), "style": "danger", "_preserve_button_content": True},
@@ -1570,7 +1579,7 @@ def _caption_deliver(chat_id, parsed, media):
     for index, text in enumerate(formats, 1):
         payload = {"chat_id": _CAPTION_DESTINATION, "parse_mode": "HTML"}
         if (index == 1 and parsed["is_movie"]) or index == 3:
-            payload["reply_markup"] = _CAPTION_FAKE_BUTTONS
+            payload["reply_markup"] = _CAPTION_QUALITY_BUTTONS
         if is_photo:
             payload.update({"photo": media["file_id"], "caption": text})
             result = _caption_tg_retry("sendPhoto", payload)
@@ -2628,13 +2637,6 @@ def draft_save(draft):
 
 
 TEMPLATE_TABLE = "b2_post_templates"
-_TEMPLATE_FIELDS = (
-    "embed_url", "embed_style", "embed_position", "embed_size",
-    "title", "title_entities", "rich_title_format", "rich_title_content",
-    "rich_title_title_html", "rich_is_rtl", "rich_media", "media_items", "media", "button_items", "buttons",
-    "button_row_formats", "button_row_explicit", "button_format", "buttons_mode", "buttons_position",
-    "buttons_width", "buttons_align",
-)
 
 
 def _templates_load(uid):
@@ -2650,61 +2652,6 @@ def _templates_load(uid):
     except Exception as exc:
         print(f"POST TEMPLATE LOAD ERROR uid={uid}: {exc}",flush=True)
         return []
-
-
-def _template_save(draft, uid, name):
-    if not supabase:
-        return False
-    try:
-        if is_admin(uid):
-            _ensure_shared_owner_table(TEMPLATE_TABLE)
-        owner_data_id = BOT_WIDE_OWNER_ID if is_admin(uid) else int(uid)
-        _button_state_sync(draft)
-        snapshot={key:copy.deepcopy(draft.get(key)) for key in _TEMPLATE_FIELDS if key in draft}
-        items=_media_items_get(draft)
-        snapshot["media_items"]=copy.deepcopy(items)
-        snapshot["media"]=copy.deepcopy(items[0]) if items else None
-        template_id="b2t_"+uuid.uuid4().hex[:16]
-        now=datetime.now(timezone.utc).isoformat()
-        supabase.table(TEMPLATE_TABLE).upsert({
-            "id":template_id,"admin_id":owner_data_id,
-            "name":str(name or "Post Template").strip()[:60] or "Post Template",
-            "data":snapshot,"created_at":now,"updated_at":now,
-        },on_conflict="id").execute()
-        return template_id
-    except Exception as exc:
-        print(f"POST TEMPLATE SAVE ERROR uid={uid}: {exc}",flush=True)
-        return False
-
-
-def _template_apply(draft, uid, template_id):
-    if not supabase:
-        return False
-    if is_admin(uid):
-        _ensure_shared_owner_table(TEMPLATE_TABLE)
-    try:
-        query=supabase.table(TEMPLATE_TABLE).select("id,data")
-        rows=(query.eq("id",str(template_id))
-              .in_("admin_id",_owner_data_scope_ids(uid))
-              .limit(1).execute().data or [])
-        if not rows:
-            return False
-        snapshot=rows[0].get("data") or {}
-        if not isinstance(snapshot,dict):
-            return False
-        draft.update(embed_url="", embed_style="inside", embed_position="bottom", embed_size="large",
-                     buttons_position="bottom", buttons_width="compact", buttons_align="left")
-        for key in _TEMPLATE_FIELDS:
-            if key in snapshot:
-                draft[key]=copy.deepcopy(snapshot[key])
-        items=_media_items_get(draft)
-        draft["media_items"]=items
-        draft["media"]=copy.deepcopy(items[0]) if items else None
-        draft["updated_at"]=time.time()
-        return bool(draft_save(draft))
-    except Exception as exc:
-        print(f"POST TEMPLATE APPLY ERROR uid={uid}: {exc}",flush=True)
-        return False
 
 
 def draft_delete(pid, uid):
@@ -2861,7 +2808,7 @@ def _draft_panel_refs_save(uid, pid, refs):
         if isinstance(item, dict) and item.get("chat_id") and item.get("message_id"):
             clean[name] = {"chat_id": int(item["chat_id"]), "message_id": int(item["message_id"])}
             if name == "preview":
-                clean[name].update({k: item[k] for k in ("message_ids", "method") if k in item})
+                clean[name].update({k: item[k] for k in ("message_ids", "method", "digest") if k in item})
     _save_setting(key, clean, actor_uid=uid)
     return clean
 
@@ -2972,7 +2919,10 @@ def _builder_preview_refresh(uid, chat_id, d):
         active = _active_panel_for_chat(chat_id)
         if record and active and active[1] in (record.get("message_ids") or [record.get("message_id")]):
             record = None
-        if record and record.get("signature") == signature:
+        digest = hashlib.sha256(signature.encode()).hexdigest()
+        if record and (record.get("signature") == signature or record.get("digest") == digest):
+            if "signature" not in record:
+                _builder_preview_store(uid, pid, chat_id, record["message_id"], method, record.get("message_ids"), signature)
             return record["message_id"]
         ids = preview_ui.refresh(
             _content_tg, lambda cid, mids: _delete_builder_preview_messages(cid, mids, uid),
@@ -2984,7 +2934,7 @@ def _builder_preview_refresh(uid, chat_id, d):
         _builder_preview_store(uid, pid, chat_id, ids[0], method, ids, signature)
         if not d.get("edit_target"):
             refs["preview"] = {"chat_id": chat_id, "message_id": ids[0],
-                               "message_ids": ids, "method": method}
+                               "message_ids": ids, "method": method, "digest": digest}
             _draft_panel_refs_save(uid, pid, refs)
         return ids[0]
 
@@ -3121,12 +3071,10 @@ def builder(chat_id,mid,d):
         [btn("Buttons",f"p_buttons:{d['id']}",emoji_key="5436275698664759373")],
         [btn("Links",f"p_btn_links:{d['id']}",emoji_key="5375129357373165375")],
         [btn("Save Edit",f"p_edit_save:{d['id']}",emoji_key="5445284980978621387")],
-        [btn("Cancel Edit", f"p_edit_cancel:{pid}"), btn("Back", f"p_edit_back:{pid}")],
+        [btn("Back", f"p_edit_back:{pid}")],
     ] if edit_mode else [
         [btn("Name",f"p_name:{d['id']}",emoji_key="5470060791883374114"),
          btn("Title",f"p_title_menu:{d['id']}",emoji_key="5334882760735598374")],
-        [btn("Templates",f"p_templates:{d['id']}"),
-         btn("Duplicate",f"p_duplicate:{d['id']}")],
         [btn("Media",f"p_media:{d['id']}",emoji_key="5375074927252621134"),
          btn("Import",f"p_import:{d['id']}",emoji_key="5431721976769027887")],
         [btn("Buttons",f"p_buttons:{d['id']}",emoji_key="5436275698664759373"),
@@ -3257,7 +3205,7 @@ def _choose_post_media(uid, cid, mid, d, replacing=False):
             text += "\n\n" + _embed_summary(d)
             _embed_controls(d, rows)
         else:
-            text += "\n\nAttached file"
+            text += "\n\nYour post already has a media file attached. Choose Replace to select a different file while keeping your caption and buttons. Review the updated preview before publishing. If you want to keep the current attachment, tap Back to return to the editor."
         actions = [btn("Replace", f"p_replace_media:{pid}")]
         if not locked:
             actions.append(btn("Remove", f"p_media_remove:{pid}", style="danger"))
@@ -5745,15 +5693,6 @@ def _callback_impl(cq):
         return
     if _session(uid).get("flow") == "details":
         _finish_details_workflow(uid, cid)
-    if _fake_feature:
-        try:
-            if _feature_panel_call(_fake_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS):
-                return
-        except Exception as fake_callback_exc:
-            print(f"FAKE CALLBACK ERROR uid={uid}: {fake_callback_exc}", flush=True)
-            traceback.print_exc()
-            answer(cq.get("id"), "Could not process this confirmation.", True)
-            return
 
     # The webhook fast-path answers the callback before this function runs.
     # Do not perform DB/network work before that acknowledgement.
@@ -5801,12 +5740,6 @@ def _callback_impl(cq):
     if data.startswith("settings_feature:"):
         return settings_menu(uid, cid, mid)
     if data.startswith("admin_feature:"):
-        # Starting another menu feature supersedes the one-shot /fake batch too.
-        if _fake_feature:
-            try:
-                _feature_panel_call(_fake_feature, "cleanup_transients", tg, uid)
-            except Exception as fake_cleanup_exc:
-                print(f"FAKE FEATURE CANCEL ERROR uid={uid}: {fake_cleanup_exc}", flush=True)
         if not is_admin(uid):
             answer(cq.get("id"), "Not authorized.", True)
             return
@@ -5864,11 +5797,11 @@ def _callback_impl(cq):
                 edit(cid,mid,"Rich Post mode is active. Switch to normal Title mode before importing to avoid overwriting Rich content.",[[btn("Back",f"p_open:{pid}")]])
                 return
             _prompt(uid, "post_import", "source", mid=mid, pid=pid)
-            edit(cid, mid, "IMPORT INTO THIS POST\n━━━━━━━━━━━━━━━━━━\n\nForward the source post to replace text, media, and supported buttons. Name and destination stay unchanged.", [[btn("Cancel", f"p_open:{pid}", style="danger")]])
+            edit(cid, mid, "IMPORT INTO THIS POST\n━━━━━━━━━━━━━━━━━━\n\nForward the source post to replace text, media, and supported buttons. Name and destination stay unchanged.", [[btn("Back", f"p_open:{pid}")]])
         return
     if data == "post_import":
         _prompt(uid, "post_import", "source", mid=mid)
-        edit(cid, mid, "IMPORT EXISTING POST\n━━━━━━━━━━━━━━━━━━\n\nForward the original post to import its text, media, and supported buttons.", [[btn("Cancel", "post", style="danger")]])
+        edit(cid, mid, "IMPORT EXISTING POST\n━━━━━━━━━━━━━━━━━━\n\nForward the original post to import its text, media, and supported buttons.", [[btn("Back", "post")]])
         return
     if data == "post_new":
         # Persist the draft as soon as the user starts creating it. If they
@@ -5911,53 +5844,6 @@ def _callback_impl(cq):
         if d:
             _prompt(uid,"post","name",mid=mid,pid=pid,return_cb=f"p_open:{pid}")
             edit(cid,mid,_page_text("post_name_prompt",**{"Post Name":d.get("name") or "—"}),[[btn("Back",f"p_open:{pid}")]])
-        return
-    if data.startswith("p_templates:"):
-        pid=data.split(":",1)[1];d=draft_load(pid,uid)
-        if d:
-            rows=[[btn("Save Current as Template",f"p_template_save:{pid}")]]
-            for item in _templates_load(uid)[:18]:
-                tid=str(item.get("id") or "")
-                label=str(item.get("name") or "Post Template")[:42]
-                if tid:rows.append([btn(label,f"p_template_apply:{pid}:{tid}")])
-            rows.append([btn("Back",f"p_open:{pid}",style="primary")])
-            edit(cid,mid,"POST TEMPLATES\n━━━━━━━━━━━━━━━━━━\n\nSave this Post's content, media and button layout as a reusable template, or tap a saved template to apply it to the current draft.",rows)
-        return
-    if data.startswith("p_template_save:"):
-        pid=data.split(":",1)[1];d=draft_load(pid,uid)
-        if d:
-            label=str(d.get("name") or d.get("title") or "Post Template").strip()[:60]
-            tid=_template_save(d,uid,label)
-            if tid:
-                send(cid, "✨ Template saved. The current draft remains unchanged.")
-            else:
-                edit(cid,mid,"The template could not be saved. Check the database connection.",[[btn("Back",f"p_templates:{pid}")]])
-        return
-    if data.startswith("p_template_apply:"):
-        parts=data.split(":")
-        if len(parts)!=3:return
-        pid,tid=parts[1],parts[2];d=draft_load(pid,uid)
-        if d:
-            if _template_apply(d,uid,tid):
-                builder(cid,mid,d)
-            else:
-                edit(cid,mid,"The template could not be applied or is unavailable.",[[btn("Back",f"p_templates:{pid}")]])
-        return
-    if data.startswith("p_duplicate:"):
-        pid=data.split(":",1)[1];d=draft_load(pid,uid)
-        if d and not d.get("edit_target"):
-            clone=copy.deepcopy(d)
-            clone["id"]=new_draft(uid)["id"]
-            clone["created_by"]=int(uid)
-            clone["created_at"]=time.time()
-            clone["updated_at"]=time.time()
-            clone["target"]="";clone["target_type"]="";clone["target_link"]=""
-            clone.pop("last_delivery",None);clone.pop("edit_target",None)
-            clone["title_count"]=0
-            if draft_save(clone):
-                builder(cid,mid,clone)
-            else:
-                edit(cid,mid,"The Post could not be duplicated. Check draft storage.",[[btn("Back",f"p_open:{pid}")]])
         return
     if data.startswith("p_title_menu:"):
         pid=data.split(":",1)[1];d=draft_load(pid,uid)
@@ -6137,14 +6023,14 @@ def _callback_impl(cq):
                 prompt_result=send(cid,f"Set new link for Button 1: {label}\nSend a URL (https://, http://, or tg://).")
                 prompt_mid=int((prompt_result.get("result") or {}).get("message_id") or 0) if prompt_result.get("ok") else 0
                 _prompt(uid,"post_bulk_button_links","link",mid=mid,pid=pid,button_index=0,prompt_mid=prompt_mid)
-                edit(cid,mid,f"BUTTON LINKS\n\nSend a new URL for each of {len(items)} buttons; other settings stay unchanged.",[[btn("Cancel",f"p_open:{pid}",style="danger")]])
+                edit(cid,mid,f"BUTTON LINKS\n\nSend a new URL for each of {len(items)} buttons; other settings stay unchanged.",[[btn("Back",f"p_open:{pid}")]])
         return
     if data.startswith("p_btn_import:"):
         pid=data.split(":",1)[1]
         d=draft_load(pid,uid)
         if d:
             _prompt(uid, "post_import_buttons", "source", mid=mid, pid=pid)
-            edit(cid, mid, "IMPORT BUTTONS\n━━━━━━━━━━━━━━━━━━\n\nForward a post with inline buttons to import supported settings; draft text and media stay unchanged.", [[btn("Cancel", f"p_buttons:{pid}", style="danger")]])
+            edit(cid, mid, "IMPORT BUTTONS\n━━━━━━━━━━━━━━━━━━\n\nForward a post with inline buttons to import supported settings; draft text and media stay unchanged.", [[btn("Back", f"p_buttons:{pid}")]])
         return
     if data.startswith("p_rich_settings:"):
         d=draft_load(data.split(":",1)[1],uid)
@@ -6497,11 +6383,6 @@ except Exception as _forward_import_error:
     _forward_feature = None
     print(f"FORWARD FEATURE IMPORT ERROR: {_forward_import_error}", flush=True)
 
-try:
-    from features import fake as _fake_feature
-except Exception as _fake_import_error:
-    _fake_feature = None
-    print(f"FAKE FEATURE IMPORT ERROR: {_fake_import_error}", flush=True)
 
 try:
     from features import change as _change_feature
@@ -6517,7 +6398,7 @@ try:
         _auto_feature.configure_storage(supabase.raw_db)
     _auto_feature.set_caption_engine(
         _caption_parse_input, _caption_build_formats, _caption_html_escape,
-        _CAPTION_FAKE_BUTTONS, _caption_build_season_message,
+        _CAPTION_QUALITY_BUTTONS, _caption_build_season_message,
         _caption_build_episode_message,
     )
 except Exception as _auto_import_error:
@@ -6598,7 +6479,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
 
     owner_settings._GRANTS.pop(uid, None)
     replace_media.clear(uid)
-    for feature in (_fake_feature, _scan_feature, _forward_feature,  _anime_feature,
+    for feature in (_scan_feature, _forward_feature,  _anime_feature,
                     _change_feature, _auto_feature, _ongoing_feature, _allpromo_feature):
         if skip_auto and feature is _auto_feature:
             continue
@@ -6642,7 +6523,7 @@ def _in_workflow(uid):
     if _session(uid).get("flow"):
         return True
     return any(uid in getattr(module, "_STATES", {}) for module in (
-        replace_media, _fake_feature, _scan_feature, _forward_feature,
+        replace_media, _scan_feature, _forward_feature,
         _anime_feature, _change_feature, _auto_feature, _ongoing_feature,
         _allpromo_feature) if module)
 
@@ -6876,17 +6757,6 @@ def _process_message_impl(msg):
                 except Exception:
                     pass
 
-    # /fake_buttons is a dedicated one-shot forwarded-post workflow; route it before
-    # other message consumers so forwarded channel posts cannot be swallowed.
-    if _fake_feature:
-        try:
-            if _feature_panel_call(_fake_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
-                return
-        except Exception as fake_exc:
-            print(f"FAKE FEATURE ERROR uid={uid} chat={cid}: {fake_exc}", flush=True)
-            traceback.print_exc()
-            if incoming_command == "/fake_buttons":
-                send(cid, "Could not start /fake_buttons. Please check the service logs.")
 
     if (_scan_feature and owner_settings._GRANTS.get(uid) == "/replace_links" and not (is_slash_command and incoming_command in core_panel_commands)
             and not incoming_text.lower().startswith("/replace_links")):
@@ -7854,7 +7724,6 @@ BOT_COMMANDS = [
     ("ongoing", "Publish a post with a changing button link"),
     ("copy_messages", "Copy messages to selected chats"),
     ("caption", "Generate and send three caption formats"),
-    ("fake_buttons", "Add Fake Quality Buttons"),
     ("replace_media", "Replace media on forwarded channel posts"),
     ("allpromo", "Broadcast to selected destinations"),
     ("font_changer", "Font Changer"),

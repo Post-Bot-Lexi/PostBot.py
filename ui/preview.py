@@ -83,8 +83,6 @@ def refresh(tg, delete, record, method, data):
                 result = tg(*change)
                 error = str(result.get("description", "")).lower().replace("_", " ")
                 if not result.get("ok") and "message is not modified" not in error and "message not modified" not in error:
-                    if method == "sendRichMessage" and (result.get("error_code") == 400 or "bad request" in error):
-                        break
                     if any(x in error for x in ("message to edit not found", "message can't be edited",
                                                 "message id invalid", "message can't be changed",
                                                 "there is no text in the message to edit")):

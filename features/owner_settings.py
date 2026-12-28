@@ -11,7 +11,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from features import anime, anime_autolinks as links, auto_config, change, destination_picker, fake
+from features import anime, anime_autolinks as links, auto_config, change, destination_picker
 
 # Menu key, public command, display name and editable installation defaults.
 FEATURES = {
@@ -23,7 +23,6 @@ FEATURES = {
     "ongoing": ("ongoing", "Ongoing", ()),
     "copy": ("copy_messages", "Copy Messages", ()),
     "caption": ("caption", "Caption", ("caption_chat", "audio", "branding", "button_url")),
-    "fake": ("fake_buttons", "Fake Buttons", ("fake_rows",)),
     "replace_media": ("replace_media", "Replace Media", ()),
     "allpromo": ("allpromo", "All Promo", ()),
     "font": ("font_changer", "Font Changer", ()),
@@ -43,7 +42,6 @@ FIELDS = {
     "change_chats": ("Processing chats", "Select a channel or group."),
     "anime_chats": ("Delivery chats", "Select a channel or group."),
     "links_chat": ("Links channel", "Select the channel where the File Bots publish links."),
-    "fake_rows": ("Button layout", "Send or forward one message with inline URL or copy buttons. Its rows and labels will be saved."),
     "helpers": ("File Bots", "Send up to 8 compatible File Bot usernames in order, separated by commas."),
     "caption_chat": ("Caption destination", "Select a channel or group."),
     "audio": ("Audio", "Send the default audio line value, up to 80 characters."),
@@ -64,11 +62,11 @@ def current(ui):
     post = ui._POST_DEFAULT
     if not isinstance(post, (tuple, list)):
         post = [int(post)] if post else []
-    return dict(post_chat=list(post), fake_rows=copy.deepcopy(fake.BUTTONS), change_chats=list(change._FIXED_DESTINATIONS),
+    return dict(post_chat=list(post), change_chats=list(change._FIXED_DESTINATIONS),
                 anime_chats=list(anime._FIXED_DESTINATIONS), links_chat=links.DEFAULT_LINKS_CHANNEL,
                 helpers=list(links.HELPER_BOTS), caption_chat=ui._CAPTION_DESTINATION,
                 audio=auto_config.AUDIO,
-                branding=auto_config.BRANDING, button_url=fake.LINK)
+                branding=auto_config.BRANDING, button_url=ui._CAPTION_QUALITY_BUTTONS["inline_keyboard"][0][0]["url"])
 
 
 def apply(ui, record):
@@ -84,15 +82,10 @@ def apply(ui, record):
     links.HELPER_BOTS = tuple(values["helpers"])
     ui._CAPTION_DESTINATION = values["caption_chat"]
     auto_config.AUDIO, auto_config.BRANDING = values["audio"], values["branding"]
-    fake.LINK = values["button_url"]
-    buttons = [[dict(b, url=fake.LINK) for b in row] for row in ui._CAPTION_FAKE_BUTTONS["inline_keyboard"]]
-    if "fake_rows" in record:
-        fake.BUTTONS = copy.deepcopy(record["fake_rows"])
-    elif fake.LINK:
-        fake.BUTTONS = copy.deepcopy(buttons)
-    ui._CAPTION_FAKE_BUTTONS = {"inline_keyboard": buttons}
+    buttons = [[dict(b, url=values["button_url"]) for b in row] for row in ui._CAPTION_QUALITY_BUTTONS["inline_keyboard"]]
+    ui._CAPTION_QUALITY_BUTTONS = {"inline_keyboard": buttons}
     if ui._auto_feature:
-        ui._auto_feature._CAPTION_BUTTONS = copy.deepcopy(ui._CAPTION_FAKE_BUTTONS)
+        ui._auto_feature._CAPTION_BUTTONS = copy.deepcopy(ui._CAPTION_QUALITY_BUTTONS)
 
 
 def configure(ui, db):
@@ -255,8 +248,6 @@ def show(ui, uid, key, mid=None, notice=""):
             lines.append("These defaults also seed first-time Auto setup. Review saved Auto routes separately.")
     else:
         return
-    if key == "fake":
-        lines.append("Forward a post with URL or copy buttons to configure the reusable button layout.")
     values = current(ui)
     if key in ("anime", "files"):
         if not connected():
@@ -283,8 +274,6 @@ def show(ui, uid, key, mid=None, notice=""):
             if len(ids) < CHAT_LIMITS[field]:
                 controls.append([ui.btn("Add " + title_field, f"cfg:edit:{key}:{field}")])
             continue
-        if field == "fake_rows":
-            val = "\n".join(" | ".join(b["text"] for b in row) for row in val)[:1400]
         if isinstance(val, list):
             val = ", ".join(map(str, val))
         lines.append(title_field + " · " + str(val or "Not set"))
@@ -297,27 +286,7 @@ def show(ui, uid, key, mid=None, notice=""):
     return _panel(ui, uid, mid, title, "\n".join(lines), buttons)
 
 
-def keyboard_from_post(ui, msg):
-    markup = ui._ongoing_feature._source_markup(msg) or {}
-    rows = markup.get("inline_keyboard") or []
-    if not rows or any(not row or len(row) > 8 for row in rows) or sum(map(len, rows)) > 100:
-        raise ValueError("Send a post with 1–100 inline buttons and up to eight per row.")
-    result = []
-    for row in rows:
-        clean = []
-        for b in row:
-            if not b.get("text") or not (b.get("url") or (b.get("copy_text") or {}).get("text")):
-                raise ValueError("Only URL and copy buttons can be reused. The prior layout is unchanged.")
-            item = {k: b[k] for k in ("text", "style", "icon_custom_emoji_id", "url", "copy_text") if b.get(k)}
-            item["_preserve_button_content"] = True
-            clean.append(item)
-        result.append(clean)
-    return result
-
-
 def parse(ui, field, msg):
-    if field == "fake_rows":
-        return keyboard_from_post(ui, msg)
     text = (msg.get("text") or "").strip()
     if field in ("audio", "branding"):
         if not 1 <= len(text) <= 80 or re.search(r"[{}\r\n\x00]", text):

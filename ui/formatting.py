@@ -118,9 +118,24 @@ def with_back(rows, parent=None, direct=False):
             items.append(item)
         if items:
             clean.append(items)
-    if parent and not direct and not found:
+    if parent and not direct and not found and not any(is_cancel(b) for row in clean for b in row):
         clean.append([{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": parent}])
-    return clean
+    back = any(is_back(b) for row in clean for b in row)
+    result = []
+    for row in clean:
+        items = []
+        for button in row:
+            if is_cancel(button):
+                if back:
+                    continue
+                button = dict(button, style="danger")
+            elif is_back(button):
+                button = dict(button, style="primary")
+            items.append(button)
+        if items:
+            result.append(items)
+    return result
+
 
 def is_notice(value):
     plain = TAG.sub("", str(value)).strip().translate(SMALL).lower()
@@ -129,6 +144,9 @@ def is_notice(value):
 
 
 def is_cancel(button):
+    if isinstance(button, dict) and (not button.get("callback_data") or any(
+            button.get(k) for k in ("_preserve_button_content", "_user_button_text", "url", "copy_text"))):
+        return False
     label = button.get("text", "") if isinstance(button, dict) else str(button)
     return bool(re.match(r"^[^a-z]*cancel\b", label.translate(SMALL).lower()))
 

@@ -38,7 +38,7 @@ def test_last_mapped_poster_only():
                first_episode=2, last_episode=3, cover_id="x", ongoing_route={"destinations":[{"id":-3}],
                "button":{"text":"My Label"}, "link":"https://t.me/DemoBot?start=Exact"})
     artifacts = dict(anime_text="Episode {count}", anime_entities=[], episode_text="Header", episode_entities=[])
-    with patch.object(auto,"_caption_artifacts",return_value=artifacts), patch.object(auto,"_save_job",return_value=True), patch.object(auto,"_get_item",return_value={"url":"https://example.org","message_id":70}), patch.object(auto,"_caption_fake_buttons",return_value={"inline_keyboard":[[{"text":"480p"}]]}), patch.object(auto,"_panel"), patch.object(auto,"_deliver_post") as send:
+    with patch.object(auto,"_caption_artifacts",return_value=artifacts), patch.object(auto,"_save_job",return_value=True), patch.object(auto,"_get_item",return_value={"url":"https://example.org","message_id":70}), patch.object(auto,"_caption_quality_buttons",return_value={"inline_keyboard":[[{"text":"480p"}]]}), patch.object(auto,"_panel"), patch.object(auto,"_deliver_post") as send:
         assert auto._run_delivery(Mock(), job)
         calls = [c.args for c in send.call_args_list if c.args[2] == -3]
         assert len(calls) == 1 and calls[0][5] == 2
