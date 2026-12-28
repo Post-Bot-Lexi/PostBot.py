@@ -6670,12 +6670,12 @@ def process_message(msg):
             TG_LOCAL.pending_command = {"uid": uid, "command_mid": mid, "deferred": {mid} if mid else set(),
                                         "prompt_first": True,
                                         "continuation": command == "/done"}
-        elif mid and uid not in replace_media._STATES and _in_workflow(uid) and not any(
+        editor = _session(uid) if not command else {}
+        if not command and editor.get("field") != "directory" and mid and uid not in replace_media._STATES and _in_workflow(uid) and not any(
                 uid in getattr(mod, "_STATES", {}) for mod in
                 (_auto_feature, _anime_feature, _ongoing_feature, _forward_feature, _allpromo_feature)):
             # Source messages still needed by copyMessage stay with their owning workflow.
             _track_transient(uid, mid)
-        editor = _session(uid) if not command else {}
         ui = sys.modules[__name__]
         if not is_admin(uid) and editor.get("flow") in {"password", "installation", "auto_settings"}:
             _clear_session(uid)

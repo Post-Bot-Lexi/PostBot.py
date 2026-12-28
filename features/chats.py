@@ -12,7 +12,7 @@ CAPS = str.maketrans("ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠ�
 LINK = re.compile(r'https://t\.me/[a-z][a-z0-9_]{2,28}bot\?start=[a-z0-9_-]{1,64}(?![a-z0-9_-])', re.I)
 NUMBER = re.compile(r'(?<!\w)-?\d{6,16}(?!\w)')
 CHECK = "ᴄʜᴇᴄᴋ ᴄʜᴀᴛꜱ"
-BULK = "Send one chat per line across as many messages as needed. Tap Check Chats when the list is complete."
+BULK = "Send a chat name, ID and Link Bot URL. For a list, send one chat per line across one or more messages, then tap Check Chats."
 
 
 def clean(value):
@@ -49,8 +49,9 @@ def save_season(cid, season, origin, mid):
     now = datetime.now(timezone.utc)
     year, month = divmod(now.year * 12 + now.month + 5, 12)
     expiry = now.replace(year=year, month=month+1, day=min(now.day, calendar.monthrange(year, month+1)[1]))
-    store.update_one({"_id": cid}, {"$set": {f"seasons.{int(season)}": {
+    result = store.update_one({"_id": cid}, {"$set": {f"seasons.{int(season)}": {
         "chat": origin, "message": mid, "expires": expiry.timestamp()}}})
+    return result.matched_count != 0
 
 
 def page(ui, uid, mid, index=0, cid=None):
@@ -76,7 +77,7 @@ def page(ui, uid, mid, index=0, cid=None):
         nav.append(ui.btn("Next", f"cfg:open:chats:{index+8}"))
     if nav:
         rows.append(nav)
-    rows += [[ui.btn("✚ Add chat", f"cfg:add:chats:{index}"), ui.btn("Import list", f"cfg:bulk:chats:{index}")], [ui.btn("Back", "settings")]]
+    rows += [[ui.btn("✚ Add chat", f"cfg:add:chats:{index}")], [ui.btn("Back", "settings")]]
     return _panel(ui, uid, mid, "Chats", f"Manage delivery chats, Link Bot URLs and saved season messages.\nSaved chats: {len(items)}", rows)
 
 
@@ -92,7 +93,7 @@ def callback(ui, uid, mid, action, args):
                [[ui.btn("Back", f"cfg:view:chats:{index}:{cid}")]])
     else:
         state["picker"] = True
-        bulk = action == "bulk"
+        bulk = action in ("add", "bulk")
         ui.picker_prompt(uid, mid, BULK if bulk else "Send the chat name, chat ID and Link Bot URL in any order. Use one line per chat.")
         controls = (CHECK, picker.BACK) if bulk else (picker.BACK,)
         picker.open_keyboard(ui.tg, uid, picker.keyboard(state, confirm=False, controls=controls))
@@ -102,9 +103,12 @@ def callback(ui, uid, mid, action, args):
 def receive(ui, uid, state, msg):
     mid, index, cid = state["mid"], state["index"], state.get("cid")
     text = (msg.get("text") or "").strip()
-    if msg.get("message_id"):
-        ui.tg("deleteMessage", {"chat_id": uid, "message_id": msg["message_id"]})
+    current = msg.get("message_id")
+    def cleanup(ids):
+        ui._delete_private_transient_ids(uid, list(dict.fromkeys(i for i in ids if i and i != mid)))
+
     if text == picker.BACK:
+        cleanup([current])
         ui._dismiss_native_reply_keyboard(uid)
         return page(ui, uid, mid, index, cid)
     if state["action"] == "season":
@@ -124,23 +128,32 @@ def receive(ui, uid, state, msg):
                 number, post = int(match[1]), int(match[3])
         if not source or source >= 0 or not number or not post or post < 1:
             return ui.send(uid, "<i>Forward a post with one season number and a visible source, or send the season number and a post link from this chat.</i>")
-        save_season(cid, number, source, post)
+        if not save_season(cid, number, source, post):
+            return ui.send(uid, "<i>Chat unavailable. Open Chats and select it again.</i>")
+        cleanup([current])
     else:
         from . import anime
-        if state["action"] == "bulk":
-            parts = state.setdefault("parts", [])
+        lines = [s for s in text.splitlines() if s.strip()] or [""]
+        shared_input = msg.get("chat_shared") or msg.get("forward_origin") or msg.get("forward_from_chat")
+        parts = state.get("parts", [])
+        batch = bool(parts or state["action"] == "bulk" or (
+            not cid and not shared_input and (len(lines) > 1 or text == CHECK)))
+        if batch:
+            if state.get("inputs"):
+                return ui.send(uid, "<i>Finish the current chat or go back before sending a list.</i>")
+            if shared_input or not text:
+                return ui.send(uid, "<i>Send one line per chat, including the chat ID and Link Bot URL.</i>")
             if text != CHECK:
-                if msg.get("chat_shared") or msg.get("forward_origin") or not text:
-                    return ui.send(uid, "<i>Send one line per chat, including the chat ID and Link Bot URL.</i>")
-                parts.extend(s for s in text.splitlines() if s.strip())
+                parts.extend(lines)
+                state["parts"] = parts
+                state.setdefault("sources", []).extend([current] * len(lines))
                 ui._set_session(uid, state)
                 return ui.picker_prompt(uid, mid, f"{BULK}\nRows received: {len(parts)}")
             if not parts:
                 return ui.send(uid, "<i>Send the chat list first.</i>")
-            text = "\n".join(parts)
-        lines = [s for s in text.splitlines() if s.strip()] or [""]
+            lines = parts
         if msg.get("forward_origin") or msg.get("forward_from_chat") or msg.get("chat_shared") or (
-                len(lines) == 1 and isinstance(picker.chat_reference(text), str) and not LINK.search(text)):
+                not batch and len(lines) == 1 and isinstance(picker.chat_reference(text), str) and not LINK.search(text)):
             try:
                 shared = picker.selection(ui.tg, uid, state, msg)
             except ValueError:
@@ -150,7 +163,7 @@ def receive(ui, uid, state, msg):
             lines = [str(shared["chat_id"])]
         if cid and len(lines) != 1:
             return ui.send(uid, "<i>Edit one chat at a time.</i>")
-        check = ui.send(uid, "<i>Checking...</i>") if len(lines) > 1 or state["action"] == "bulk" else {}
+        check = ui.send(uid, "<i>Checking...</i>") if batch else {}
         failed, bot = [], None
         for i, line in enumerate(lines, 1):
             try:
@@ -171,17 +184,20 @@ def receive(ui, uid, state, msg):
                     name = actual or name
                 missing = [k for k, v in (("chat ID", target), ("chat name", name or not target), ("Link Bot URL", link)) if not v]
                 if missing:
-                    if len(lines) == 1 and state["action"] != "bulk":
+                    if not batch:
+                        state.setdefault("inputs", []).append(current)
                         state.update(target=target, name=name, link=link)
                         ui._set_session(uid, state)
                     raise ValueError("Send the " + " and ".join(missing) + ".")
                 store.update_one({"_id": target}, {"$set": {"name": name, "key": key(name), "link": link}}, upsert=True)
             except ValueError as exc:
-                if len(lines) == 1 and state["action"] != "bulk":
+                if not batch:
                     return ui.send(uid, "<i>" + html.escape(str(exc)) + "</i>")
                 failed.append(str(i))
-        if check and (check.get("result") or {}).get("message_id"):
-            ui.tg("deleteMessage", {"chat_id": uid, "message_id": check["result"]["message_id"]})
+        sources = state.get("sources", [])
+        keep = {sources[int(i)-1] for i in failed if int(i) <= len(sources)}
+        cleanup([current, ((check or {}).get("result") or {}).get("message_id"), *state.get("inputs", []),
+                 *(i for i in sources if i not in keep)])
         ui._dismiss_native_reply_keyboard(uid)
         if failed:
             page(ui, uid, mid, index, cid)

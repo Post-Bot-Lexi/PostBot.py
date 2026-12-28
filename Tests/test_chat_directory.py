@@ -50,17 +50,19 @@ def test_directory_multimessage_import():
     from features import anime
     ui = Mock()
     ui.send.return_value = {"ok": True, "result": {"message_id": 22}}
-    state = {"mid": 4, "index": 0, "action": "bulk"}
+    state = {"mid": 4, "index": 0, "action": "add"}
     db = Mock()
     def verify(tg, cid, bot):
         return True, "", {"title": f"Sky {-cid-1002100000000} Hindi"}, 55
     with patch.object(chats, "store", db), patch.object(chats, "page"), patch.object(anime, "_validate_target", verify), patch.object(chats.picker, "can_manage", return_value=True):
         for batch in range(4):
             text = "\n".join(f"{i+1}. Sky {i} / -100{2100000000+i} / https://t.me/DemoBot?start=Sample{i}" for i in range(batch*40,batch*40+40))
-            chats.receive(ui, 7, state, {"text":text})
+            chats.receive(ui, 7, state, {"text": text, "message_id": 40+batch})
         db.update_one.assert_not_called()
-        chats.receive(ui, 7, state, {"text":chats.CHECK})
+        ui._delete_private_transient_ids.assert_not_called()
+        chats.receive(ui, 7, state, {"text":chats.CHECK, "message_id": 50})
         assert db.update_one.call_count == 160
+        ui._delete_private_transient_ids.assert_called_once_with(7, [50, 22, 40, 41, 42, 43])
         assert sum(c.args[1] == "<i>Checking...</i>" for c in ui.send.call_args_list) == 1
 
 
@@ -106,8 +108,39 @@ def test_season_forward_source_and_manual_fallback():
         chats.receive(ui, 42, state, {"caption": "Night Sky\nSeason 2", "forward_origin": {"type": "hidden_user"}})
         db.update_one.assert_not_called()
         chats.receive(ui, 42, state, {"caption": "Night Sky Hindi\nSᴇᴀꜱᴏɴ: 02\nEpisodes: 12", "forward_origin": origin, "message_id": 999})
+        ui._delete_private_transient_ids.assert_called_once_with(42, [999])
         selector, update = db.update_one.call_args.args
         ref = update["$set"]["seasons.2"]
         assert selector == {"_id": -100777} and ref["chat"] == -100555 and ref["message"] == 321
         chats.receive(ui, 42, state, {"text": "3 https://t.me/c/777/343"})
         assert db.update_one.call_args.args[1]["$set"]["seasons.3"]["message"] == 343
+
+
+def test_directory_partial_and_failed_cleanup():
+    from features import anime
+    ui = Mock()
+    state = {"mid": 4, "index": 0, "action": "add"}
+    with patch.object(chats, "store") as db, patch.object(chats, "page"), patch.object(anime, "_validate_target", return_value=(True, "", {"title": "Night Sky"}, 55)), patch.object(chats.picker, "can_manage", return_value=True):
+        chats.receive(ui, 7, state, {"text": "Night Sky", "message_id": 10})
+        ui._delete_private_transient_ids.assert_not_called()
+        message = {"text": "-1002100000001 / https://t.me/DemoBot?start=Key", "message_id": 11}
+        db.update_one.side_effect = RuntimeError("offline")
+        with pytest.raises(RuntimeError):
+            chats.receive(ui, 7, state, message)
+        ui._delete_private_transient_ids.assert_not_called()
+        db.update_one.side_effect = None
+        chats.receive(ui, 7, state, message)
+        ui._delete_private_transient_ids.assert_called_once_with(7, [11, 10])
+
+
+def test_keep_list_message_with_invalid_row():
+    from features import anime
+    ui = Mock()
+    ui.send.return_value = {"result": {"message_id": 22}}
+    state = {"mid": 4, "index": 0, "action": "add"}
+    with patch.object(chats, "store"), patch.object(chats, "page"), patch.object(anime, "_validate_target", return_value=(True, "", {"title": "Night Sky"}, 55)), patch.object(chats.picker, "can_manage", return_value=True):
+        line = "Night Sky / -1002100000001 / https://t.me/DemoBot?start=Key"
+        chats.receive(ui, 7, state, {"message_id": 31, "text": line + "\nInvalid"})
+        chats.receive(ui, 7, state, {"message_id": 32, "text": line})
+        chats.receive(ui, 7, state, {"message_id": 33, "text": chats.CHECK})
+        ui._delete_private_transient_ids.assert_called_once_with(7, [33, 22, 32])
