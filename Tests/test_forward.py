@@ -194,9 +194,8 @@ class ForwardDestinationPanelTests(unittest.TestCase):
             self.assertEqual(edit["message_id"], 77)
             self.assertIn("Send the first source message", edit["text"])
             rows = edit["reply_markup"]["inline_keyboard"]
-            self.assertEqual(len(rows), 2)
-            self.assertTrue(rows[0][0]["text"].endswith("ᴅᴇꜱᴛɪɴᴀᴛɪᴏɴ"))
-            self.assertEqual(rows[1][0]["text"], "❮❮ ʙᴀᴄᴋ")
+            self.assertEqual(rows, [])
+            self.assertTrue(edit["text"].startswith("<i>"))
             self.assertNotIn(("deleteMessage", {"chat_id": uid, "message_id": 77}), calls)
             self.assertIn(("deleteMessage", {"chat_id": uid, "message_id": 78}), calls)
             self.assertEqual(state["progress_message_id"], 77)

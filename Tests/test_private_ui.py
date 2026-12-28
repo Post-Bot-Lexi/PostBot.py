@@ -350,6 +350,8 @@ class TaskMessages(ChatHarness):
             self.forward(i, i)
             self.forward(i+1, i+1)
             self.message(i+2, photo=[{"file_id": "media"}], caption="Season Details")
+            last = next(p for m,p in reversed(self.calls) if m == "editMessageText")
+            self.assertEqual([b["callback_data"].split(":")[:2] for row in last["reply_markup"]["inline_keyboard"] for b in row], [["auto","start"]])
         auto._validate_configuration.assert_not_called()
         saved = auto._active_jobs(self.uid)
         self.assertTrue(all(j["needs_preflight"] and j["cover_id"] == "media" for j in saved))
@@ -447,7 +449,8 @@ class TaskMessages(ChatHarness):
         labels = [b["text"] for row in controls[-1]["reply_markup"]["inline_keyboard"] for b in row]
         self.assertIn("ᴀɴᴏᴛʜᴇʀ ᴅᴇꜱᴛɪɴᴀᴛɪᴏɴ", labels)
         self.assertNotIn("Use Last Destination", labels)
-        self.assertIn("❮❮ ʙᴀᴄᴋ", labels)
+        self.assertNotIn("❮❮ ʙᴀᴄᴋ", labels)
+        self.assertEqual(len(labels), 2)
         self.check_controls()
         self.calls.clear()
         self.tap(last, "copyq:new:" + token)
@@ -455,25 +458,16 @@ class TaskMessages(ChatHarness):
         self.assertEqual(state["destination_ids"], [])
         self.assertTrue(any("keyboard" in (body.get("reply_markup") or {}) for _, body in self.calls))
 
-    def test_copy_queue_back_edits_to_source_prompt(self):
+    def test_copy_source_and_range_are_prompts(self):
         state = self._destination()
-        self.message(4, text="private QA")
-        self.message(5, text="/done")
-        self.assertEqual(state["step"], "queue_confirm")
-        mid = state["progress_message_id"]
-        self.calls.clear()
-        self.tap(mid, "copyq:back:" + state["token"])
-        self.assertEqual(state["step"], "source")
-        self.assertEqual(state["progress_message_id"], mid)
-        edits = [(method, payload) for method, payload in self.calls if method == "editMessageText"]
-        self.assertEqual(len(edits), 1)
-        method, payload = edits[0]
-        self.assertEqual(payload["message_id"], mid)
-        self.assertIn("Send the first source message", payload["text"])
-        rows = payload["reply_markup"]["inline_keyboard"]
-        self.assertEqual(len(rows), 2)
-        self.assertEqual(rows[1][0]["text"], "❮❮ ʙᴀᴄᴋ")
-        self.assertEqual(payload["parse_mode"], "HTML")
+        for word in ("first source", "LAST"):
+            prompt = next(p for m, p in reversed(self.calls) if m == "editMessageText")
+            self.assertEqual(prompt["message_id"], state["progress_message_id"])
+            self.assertIn(word, prompt["text"])
+            self.assertTrue(prompt["text"].removeprefix("✨ ").startswith("<i>"), prompt)
+            self.assertFalse((prompt.get("reply_markup") or {}).get("inline_keyboard"))
+            if word == "first source":
+                self.forward(4, 100)
 
     def test_reopen_copy_forgets_destination(self):
         self._destination()
