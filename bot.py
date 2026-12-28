@@ -586,7 +586,17 @@ def tg(method, payload=None):
     if ui and method in {"sendMessage", "sendDocument", "editMessageText"} and result.get("ok"):
         sent = int((result.get("result") or {}).get("message_id") or mid or 0)
         if sent and fresh and (method.startswith("send") or pending.get("continuation")):
-            _retire_after_reply(cid, sent, pending, is_page and not task)
+            # Send the keyboard immediately after its editable prompt. Keep the
+            # prompt as the command response even if Telegram rejects the keyboard.
+            if picker and pending.get("copy_prompt"):
+                pending.pop("dismiss_keyboard", None)
+                _retire_after_reply(cid, pending.pop("copy_prompt"), pending, False)
+            elif task and getattr(TG_LOCAL, "feature_title", None) == "COPY MESSAGES" and (
+                    method == "sendMessage" and "DESTINATION SELECTION" in str(payload.get("text")).translate(ui_format.SMALL).upper()):
+                pending["copy_prompt"] = sent
+                return result
+            else:
+                _retire_after_reply(cid, sent, pending, is_page and not task)
         if sent and picker:
             _retire_picker(cid, sent)
             PICKER_ANCHORS[cid] = sent
@@ -6720,8 +6730,13 @@ def process_message(msg):
         TG_LOCAL.opening_feature = False
         TG_LOCAL.direct_page = None
         TG_LOCAL.retired_command = None
-        TG_LOCAL.pending_command = before
-        TG_LOCAL.private_uid = old
+        pending = getattr(TG_LOCAL, "pending_command", None)
+        try:
+            if pending and pending is not before and pending.get("copy_prompt"):
+                _retire_after_reply(uid, pending.pop("copy_prompt"), pending, False)
+        finally:
+            TG_LOCAL.pending_command = before
+            TG_LOCAL.private_uid = old
 
 
 def _process_message_impl(msg):

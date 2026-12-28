@@ -458,6 +458,17 @@ class TaskMessages(ChatHarness):
         self.assertEqual(state["destination_ids"], [])
         self.assertTrue(any("keyboard" in (body.get("reply_markup") or {}) for _, body in self.calls))
 
+    def test_copy_picker_opens_before_command_cleanup(self):
+        for command in ("/copy_message", "/copy_messages"):
+            self.calls.clear()
+            self.message(1, text=command)
+            start = next(i for i,(m,p) in enumerate(self.calls) if m == "sendMessage" and "Select CHANNEL" in p["text"])
+            method, picker = self.calls[start+1]
+            self.assertEqual(method, "sendMessage")
+            self.assertEqual(picker["text"], "<i>Select a option below.👇</i>")
+            self.assertIn("keyboard", picker["reply_markup"])
+            self.assertTrue(any(m=="deleteMessages" and 1 in p["message_ids"] for m,p in self.calls[start+2:]))
+
     def test_copy_source_and_range_are_prompts(self):
         state = self._destination()
         for word in ("first source", "LAST"):
