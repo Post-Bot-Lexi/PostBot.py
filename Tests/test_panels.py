@@ -490,7 +490,7 @@ class PersistentPanelTests(unittest.TestCase):
             self.assertFalse(bot.has_access(9988))
             lookup.assert_not_called()
             self.assertNotIn("/access_settings", bot.OWNER_COMMANDS)
-            self.assertNotIn("/add_admin", bot.OWNER_COMMANDS)
+            self.assertIn("/add_admin", bot.OWNER_COMMANDS)
 
     def test_async_cleanup_snapshot_does_not_delete_a_new_prompt(self):
         from concurrent.futures import Future

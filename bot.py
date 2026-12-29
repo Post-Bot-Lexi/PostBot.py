@@ -5701,6 +5701,10 @@ def _callback_impl(cq):
             return
     if data == "nonuser_message" and owner_settings._GRANTS.get(uid) != "/nonuser_message_settings":
         return
+    if data.startswith("addadmin_"):
+        if cid == uid and is_admin(uid) and owner_settings._GRANTS.get(uid) == "/add_admin":
+            _feature_panel_call(_addadmin_feature, "handle_callback", cq, tg, is_admin, ADMIN_IDS, answer)
+        return
     if data.startswith("scan:") and owner_settings._GRANTS.get(uid) != "/replace_links":
         return
     if _session(uid).get("flow") == "details":
@@ -6417,6 +6421,8 @@ except Exception as _auto_import_error:
     _auto_feature = None
     print(f"AUTO FEATURE IMPORT ERROR: {_auto_import_error}", flush=True)
 
+from features import addadmin as _addadmin_feature
+
 try:
     from features import scan as _scan_feature
 except Exception as _scan_import_error:
@@ -6492,7 +6498,7 @@ def _cancel_user_feature_workflows(uid, chat_id=None, notify=False, skip_auto=Fa
     owner_settings._GRANTS.pop(uid, None)
     replace_media.clear(uid)
     for feature in (_scan_feature, _forward_feature,  _anime_feature,
-                    _change_feature, _auto_feature, _ongoing_feature, _allpromo_feature):
+                    _change_feature, _auto_feature, _ongoing_feature, _allpromo_feature, _addadmin_feature):
         if skip_auto and feature is _auto_feature:
             continue
         if feature is _auto_feature and feature:
@@ -6537,7 +6543,7 @@ def _in_workflow(uid):
     return any(uid in getattr(module, "_STATES", {}) for module in (
         replace_media, _scan_feature, _forward_feature,
         _anime_feature, _change_feature, _auto_feature, _ongoing_feature,
-        _allpromo_feature) if module)
+        _allpromo_feature, _addadmin_feature) if module)
 
 
 def process_message(msg):
@@ -6604,6 +6610,9 @@ def process_message(msg):
             if editor.get("flow") == "auto_settings" and editor.get("waiting"):
                 from features import auto_settings
                 return auto_settings.message(ui, msg, command)
+        if not command and is_admin(uid) and owner_settings._GRANTS.get(uid) == "/add_admin":
+            if _feature_panel_call(_addadmin_feature, "handle_message", msg, tg, is_admin, ADMIN_IDS):
+                return
         if not command and is_admin(uid) and replace_media.receive(sys.modules[__name__], uid, msg):
             return
         if not command and _auto_feature and uid in _auto_feature._STATES and is_admin(uid):

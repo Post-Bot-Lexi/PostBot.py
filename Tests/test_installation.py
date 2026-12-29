@@ -20,7 +20,8 @@ class Installation(ChatHarness):
         self.stack.enter_context(patch.object(scan, "_STATES", {}))
 
     def test_hidden_settings_and_owner_actions(self):
-        self.assertFalse({"/access_settings","/add_admin"} & bot.OWNER_COMMANDS)
+        self.assertNotIn("/access_settings", bot.OWNER_COMMANDS)
+        self.assertIn("/add_admin", bot.OWNER_COMMANDS)
         self.assertIn("/nonuser_message_settings", bot.OWNER_COMMANDS)
         visible = {k for k, v in bot.BOT_COMMANDS}
         self.assertFalse(any(k.endswith("settings") for k in visible))
@@ -381,3 +382,34 @@ class Installation(ChatHarness):
             setup.save(bot, "helpers", [])
             self.assertIn("helpers", setup.missing(bot, "anime"))
             client.assert_not_called()
+
+class AdminInstallation(ChatHarness):
+    def test_add_admin_review(self):
+        from features import addadmin as a
+        self.stack.enter_context(patch.object(a, "_STATES", {}))
+        self.stack.enter_context(patch.object(a, "_COLLECTION", _MemoryCollection()))
+        self.stack.enter_context(patch.object(setup, "_GRANTS", {}))
+        self.stack.enter_context(patch.object(setup, "connected", return_value=True))
+        self.stack.enter_context(patch.dict(os.environ, OWNER_ACTION_PASSWORD="test-only", PASS=""))
+        def transport(method, payload):
+            if method == "getChat":
+                return {"ok": True, "result": {"id": -1001234567890, "title": "News & Media", "type": "channel"}}
+            return self.telegram(method, payload)
+        self.stack.enter_context(patch.object(bot,"_telegram_request",transport))
+        self.message(1,text="/add_admin")
+        self.message(2,text="test-only")
+        self.message(3,text="@test_user,TEST_USER;SecondBot")
+        self.assertEqual(a._STATES[self.uid]["step"],"chat_picker")
+        self.message(4,chat_shared=dict(request_id=a._CHANNEL_REQUEST_ID,chat_id=-1001234567890))
+        self.message(5,text="ᴄᴏɴғɪʀᴍ")
+        state=a._STATES[self.uid]
+        self.assertEqual(state["step"],"confirm")
+        review=next(p for _,p in self.calls if "Usernames:" in p.get("text",""))
+        self.assertEqual([[b["style"] for b in row] for row in review["reply_markup"]["inline_keyboard"]], [["success","danger"],["primary"]])
+        self.assertIn("@test_user, @SecondBot",review["text"])
+        self.assertIn("News &amp; Media",review["text"])
+        self.tap(state["prompt_id"], "addadmin_targets")
+        self.assertEqual(state["step"],"chat_picker")
+        self.message(6,text="Confirm")
+        self.tap(state["prompt_id"],"addadmin_cancel")
+        self.assertNotIn(self.uid,a._STATES)
